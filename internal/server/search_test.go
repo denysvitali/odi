@@ -720,15 +720,12 @@ func TestBuildSearchFilters_BothDates(t *testing.T) {
 }
 
 func TestBuildSearchFilters_HasBarcode(t *testing.T) {
-	hasBarcode := true
-	filters := buildSearchFilters(SearchRequest{
-		HasBarcode: &hasBarcode,
-	})
-	require.Len(t, filters, 1)
-
-	filterJSON, _ := json.Marshal(filters[0])
-	assert.Contains(t, string(filterJSON), "barcode")
-	assert.Contains(t, string(filterJSON), "exists")
+	exists := map[string]any{"exists": map[string]any{"field": "barcode"}}
+	assert.Nil(t, buildSearchFilters(SearchRequest{}))
+	assert.Equal(t, []map[string]any{exists}, buildSearchFilters(SearchRequest{HasBarcode: new(true)}))
+	assert.Equal(t, []map[string]any{
+		{"bool": map[string]any{"must_not": exists}},
+	}, buildSearchFilters(SearchRequest{HasBarcode: new(false)}))
 }
 
 func TestBuildSearchFilters_Title(t *testing.T) {
@@ -776,5 +773,33 @@ func TestSearchAndFacets_FilterOnlyUsesMatchAll(t *testing.T) {
 				require.NotEmpty(t, query["filter"])
 			})
 		}
+	}
+}
+
+func TestIndexedDocumentResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		payload string
+		want    int
+		body    string
+	}{
+		{"source", 200, `{"found":true,"_source":{"title":"Synthetic","date":"2026-01-01"}}`, 200, `{"title":"Synthetic","date":"2026-01-01"}`},
+		{"missing", 404, `{"found":false}`, 404, `{"error":"document not found"}`},
+		{"upstream error", 400, `{"error":{"reason":"synthetic detail"},"status":400}`, 500, `{"error":"internal server error"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := searchTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.URL.Query().Get("_source_includes"))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.payload)
+			})
+			ms.router.GET("/api/v1/documents/:id", ms.handleGetDocument)
+			w := httptest.NewRecorder()
+			ms.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/documents/abc_1", nil))
+			assert.Equal(t, tc.want, w.Code)
+			assert.JSONEq(t, tc.body, w.Body.String())
+		})
 	}
 }

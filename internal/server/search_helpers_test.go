@@ -30,7 +30,7 @@ func TestSearchAndFacets_QueryParity(t *testing.T) {
 				"companies":  []string{"Example"},
 				"dateFrom":   "2025-01-01",
 				"dateTo":     "2025-12-31",
-				"hasBarcode": true,
+				"hasBarcode": false,
 				"title":      "Statement",
 				"docTypes":   []string{"invoice"},
 				"tags":       []string{"paid"},
@@ -42,6 +42,9 @@ func TestSearchAndFacets_QueryParity(t *testing.T) {
 				require.Equal(t, http.StatusOK, w.Code)
 			}
 			require.Len(t, queries, 2)
+			assert.Contains(t, queries[0].(map[string]any)["bool"].(map[string]any)["filter"], map[string]any{
+				"bool": map[string]any{"must_not": map[string]any{"exists": map[string]any{"field": "barcode"}}},
+			})
 			assert.Equal(t, queries[0], queries[1], "facet counts must use the same query as result hits")
 		})
 	}

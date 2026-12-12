@@ -132,7 +132,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/DocumentResponse"
+                $ref: "#/components/schemas/Document"
         "400":
           description: Invalid document ID format
           content:
@@ -322,11 +322,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Duplicate document detected
+          description: All submitted pages were duplicates. Each page identifies its existing document.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/UploadResponse"
         "413":
           description: Request too large
           content:
@@ -872,6 +872,28 @@ components:
         searchTerm:
           type: string
           example: "invoice"
+          description: Leave empty for a filter-only search.
+        companies:
+          type: array
+          items:
+            type: string
+        docTypes:
+          type: array
+          items:
+            type: string
+        tags:
+          type: array
+          items:
+            type: string
+        dateFrom:
+          type: string
+        dateTo:
+          type: string
+        title:
+          type: string
+        hasBarcode:
+          type: boolean
+          description: True includes only documents with barcodes, false only documents without. Omit to include both.
         size:
           type: integer
           description: Page size (max 1000)
@@ -914,9 +936,21 @@ components:
         barcode:
           $ref: "#/components/schemas/Barcode"
         additionalBarcodes:
-          type: array
+          type: [array, "null"]
           items:
             $ref: "#/components/schemas/Barcode"
+        docType:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        summary:
+          type: string
+        keyFacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/KeyFact"
 
     Company:
       type: object
@@ -937,28 +971,11 @@ components:
     Barcode:
       type: object
       properties:
-        type:
+        text:
           type: string
-        data:
-          type: string
-
-    DocumentResponse:
-      type: object
-      properties:
-        _index:
-          type: string
-        _id:
-          type: string
-        _version:
-          type: integer
-        _seq_no:
-          type: integer
-        _primary_term:
-          type: integer
-        found:
-          type: boolean
-        _source:
-          $ref: "#/components/schemas/Document"
+        qr_bill:
+          type: [object, "null"]
+          description: Parsed Swiss QR bill, if present.
 
     UploadResponse:
       type: object

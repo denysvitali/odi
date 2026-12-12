@@ -66,52 +66,13 @@ type similarSearchResponse struct {
 // genuinely distinct neighbours. This is pure OpenSearch (no LLM) so it works
 // in headless deployments.
 func (s *Server) handleSimilarDocuments(c *gin.Context) {
+	// The more_like_this query references the document by ID. Avoid fetching
+	// potentially megabytes of OCR text just to exclude same-scan siblings.
+	docResp := s.indexedDocument(c, "scanID")
+	if docResp == nil {
+		return
+	}
 	docId := c.Param("id")
-	if docId == "" {
-		c.JSON(http.StatusBadRequest, badRequest)
-		return
-	}
-	if !docIdRegexp.MatchString(docId) {
-		c.JSON(http.StatusBadRequest, badRequest)
-		return
-	}
-
-	ctx := c.Request.Context()
-
-	// We only need the document to (a) confirm it exists and (b) read its
-	// scanID so we can exclude same-scan siblings from the rail. We deliberately
-	// restrict _source to scanID via SourceIncludes: the full source includes the
-	// OCR `text` field which can be megabytes, and transferring/decoding it here
-	// is pure waste — the more_like_this query references the source doc by
-	// {_index,_id}, so OpenSearch uses its analysed terms internally and never
-	// needs the raw text round-tripped through this handler.
-	docResp, err := s.osClient.Document.Get(ctx, opensearchapi.DocumentGetReq{
-		Index:      s.osIndex,
-		DocumentID: docId,
-		Params: opensearchapi.DocumentGetParams{
-			SourceIncludes: []string{"scanID"},
-		},
-	})
-	// The OpenSearch client returns a non-nil error for any non-2xx status, but
-	// still hands back the response, so we inspect the status code first to
-	// distinguish a genuine "not found" from a transport/server failure.
-	if docResp != nil {
-		statusCode := docResp.Inspect().Response.StatusCode
-		if statusCode == http.StatusNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "document not found"})
-			return
-		}
-		if statusCode >= 400 {
-			log.Warnf("unable to get document %s: %s", docId, docResp.Inspect().Response.Status())
-			c.JSON(http.StatusInternalServerError, internalServerError)
-			return
-		}
-	}
-	if err != nil {
-		log.Errorf("unable to fetch document %s from OpenSearch: %v", docId, err)
-		c.JSON(http.StatusInternalServerError, internalServerError)
-		return
-	}
 
 	// Only scanID is projected (see SourceIncludes above), so decode into a
 	// minimal struct rather than the full models.Document.
@@ -119,7 +80,7 @@ func (s *Server) handleSimilarDocuments(c *gin.Context) {
 		ScanID string `json:"scanID"`
 	}
 	if err := json.Unmarshal(docResp.Source, &doc); err != nil {
-		log.Errorf("unable to decode document %s: %v", docId, err)
+		log.Errorf("unable to decode document %s", docId)
 		c.JSON(http.StatusInternalServerError, internalServerError)
 		return
 	}
@@ -130,9 +91,9 @@ func (s *Server) handleSimilarDocuments(c *gin.Context) {
 	// correctness requirement: similarHits already excludes the source document
 	// itself, so a text-less seed simply yields a more_like_this result with
 	// few/no hits, which is the same empty rail the caller would have seen.
-	hits, err := s.similarHits(ctx, docResp.Index, docId, doc.ScanID)
+	hits, err := s.similarHits(c.Request.Context(), docResp.Index, docId, doc.ScanID)
 	if err != nil {
-		log.Errorf("unable to gather similar documents for %s: %v", docId, err)
+		log.Errorf("unable to gather similar documents for %s", docId)
 		c.JSON(http.StatusInternalServerError, internalServerError)
 		return
 	}
@@ -210,10 +171,12 @@ func (s *Server) similarHits(ctx context.Context, srcIndex, srcID, scanID string
 		Indices: []string{s.osIndex},
 		Body:    bytes.NewReader(jsonBody),
 	})
+	if searchResp != nil && searchResp.Inspect().Response != nil {
+		defer searchResp.Inspect().Response.Body.Close()
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer searchResp.Inspect().Response.Body.Close()
 
 	if searchResp.Inspect().Response.StatusCode >= 400 {
 		return nil, errSimilarSearchFailed

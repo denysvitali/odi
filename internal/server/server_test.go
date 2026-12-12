@@ -376,3 +376,37 @@ func TestHandleStartReindex_StorageUnsupported(t *testing.T) {
 
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
+
+type trackedPageReader struct {
+	*bytes.Reader
+	closed bool
+}
+
+func (r *trackedPageReader) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestMediaClosesStorageReader(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		cached     bool
+	}{
+		{"original", "/api/v1/files/abc/1", false},
+		{"generated", "/api/v1/thumbnails/abc_1", false},
+		{"cached", "/api/v1/thumbnails/abc_1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &trackedPageReader{Reader: bytes.NewReader(createTestPNG())}
+			store := newMockRWStorage()
+			store.pages["abc_1"] = &models.ScannedPage{Reader: reader}
+			thumbs := &mockThumbnailStorage{exists: tc.cached, thumb: &models.ThumbnailPage{Reader: reader}}
+			ms := setupTestServer(thumbs, store)
+			ms.router.GET("/api/v1/files/:scanID/:sequenceId", ms.handleGetFile)
+			w := httptest.NewRecorder()
+			ms.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.True(t, reader.closed)
+		})
+	}
+}

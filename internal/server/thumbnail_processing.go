@@ -212,6 +212,7 @@ func (s *Server) ensureStoredThumbnail(ctx context.Context, scanID string, seque
 	if err != nil {
 		return false, false, fmt.Errorf("retrieve page: %w", err)
 	}
+	defer closeStorageReader(page.Reader)
 	if _, err := page.Reader.Seek(0, io.SeekStart); err != nil {
 		return false, false, fmt.Errorf("seek page: %w", err)
 	}

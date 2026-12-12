@@ -39,7 +39,7 @@ func (s *Server) handleSearch(c *gin.Context) {
 	}
 
 	if searchRequest.ScrollId != "" {
-		s.streamScroll(c, searchRequest.ScrollId, fmt.Sprintf("scrollId=%q", searchRequest.ScrollId))
+		s.streamScroll(c, searchRequest.ScrollId, "search")
 		return
 	}
 
@@ -99,11 +99,11 @@ func buildSearchFilters(req SearchRequest) []map[string]any {
 	}
 
 	if req.HasBarcode != nil {
-		filters = append(filters, map[string]any{
-			"exists": map[string]any{
-				"field": "barcode",
-			},
-		})
+		clause := map[string]any{"exists": map[string]any{"field": "barcode"}}
+		if !*req.HasBarcode {
+			clause = map[string]any{"bool": map[string]any{"must_not": clause}}
+		}
+		filters = append(filters, clause)
 	}
 
 	if req.Title != "" {
@@ -194,12 +194,14 @@ func (s *Server) streamScroll(c *gin.Context, scrollID, logCtx string) {
 			Scroll: 10 * time.Minute,
 		},
 	})
+	if scrollResp != nil && scrollResp.Inspect().Response != nil {
+		defer scrollResp.Inspect().Response.Body.Close()
+	}
 	if err != nil {
-		log.Errorf("unable to perform scroll (%s): %v", logCtx, err)
+		log.Errorf("unable to perform scroll (%s)", logCtx)
 		c.JSON(http.StatusInternalServerError, internalServerError)
 		return
 	}
-	defer scrollResp.Inspect().Response.Body.Close()
 	if scrollResp.Inspect().Response.StatusCode >= 400 {
 		log.Errorf("scroll returned error (%s): %s", logCtx, scrollResp.Inspect().Response.Status())
 		c.JSON(http.StatusInternalServerError, internalServerError)
@@ -215,6 +217,13 @@ func (s *Server) streamResponseBody(c *gin.Context, body io.Reader, errMsg strin
 	c.Header("Content-Type", "application/json")
 	if _, err := io.Copy(c.Writer, body); err != nil {
 		logStreamError(c, err, errMsg)
+	}
+}
+
+// Storage backends may return an open file or a plain in-memory reader.
+func closeStorageReader(reader io.Reader) {
+	if closer, ok := reader.(io.Closer); ok {
+		_ = closer.Close()
 	}
 }
 
@@ -239,6 +248,8 @@ func (s *Server) returnDocument(c *gin.Context, scanID string, sequenceIdStr str
 		c.JSON(http.StatusInternalServerError, internalServerError)
 		return
 	}
+
+	defer closeStorageReader(page.Reader)
 
 	// Detect content type from the first 512 bytes, then seek back.
 	buf := make([]byte, 512)
@@ -303,6 +314,7 @@ func (s *Server) handleGetThumbnail(c *gin.Context) {
 			if err != nil {
 				log.Warnf("error retrieving thumbnail: %v", err)
 			} else {
+				defer closeStorageReader(thumb.Reader)
 				c.Header("Content-Type", "image/jpeg")
 				c.Status(http.StatusOK)
 				_, err = io.Copy(c.Writer, thumb.Reader)
@@ -325,6 +337,8 @@ func (s *Server) handleGetThumbnail(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, internalServerError)
 			return
 		}
+
+		defer closeStorageReader(page.Reader)
 
 		// Generate thumbnail
 		_, err = page.Reader.Seek(0, io.SeekStart)
@@ -391,40 +405,42 @@ type Document[T any] struct {
 
 var docIdRegexp = regexp.MustCompile("^([0-9a-f-]+)_([0-9]+)$")
 
-func (s *Server) handleGetDocument(c *gin.Context) {
-	docId := c.Param("id")
-	if docId == "" {
+// indexedDocument reads the source once for the viewer or a projection for
+// related documents. The OpenSearch client returns both a response and an
+// error on 404, but a transport failure may have no response at all.
+func (s *Server) indexedDocument(c *gin.Context, fields ...string) *opensearchapi.DocumentGetResp {
+	id := c.Param("id")
+	if !docIdRegexp.MatchString(id) {
 		c.JSON(http.StatusBadRequest, badRequest)
-		return
+		return nil
 	}
 
-	if !docIdRegexp.MatchString(docId) {
-		c.JSON(http.StatusBadRequest, badRequest)
-		return
-	}
-
-	docResp, err := s.osClient.Document.Get(c.Request.Context(), opensearchapi.DocumentGetReq{
+	doc, err := s.osClient.Document.Get(c.Request.Context(), opensearchapi.DocumentGetReq{
 		Index:      s.osIndex,
-		DocumentID: docId,
+		DocumentID: id,
+		Params:     opensearchapi.DocumentGetParams{SourceIncludes: fields},
 	})
-	if err != nil {
-		log.Errorf("unable to fetch document %s from OpenSearch: %v", docId, err)
-		c.JSON(http.StatusInternalServerError, internalServerError)
-		return
+	if doc != nil && doc.Inspect().Response != nil {
+		response := doc.Inspect().Response
+		defer response.Body.Close()
+		if response.StatusCode == http.StatusNotFound {
+			c.JSON(http.StatusNotFound, gin.H{"error": "document not found"})
+			return nil
+		}
+		if err == nil && response.StatusCode < 400 {
+			return doc
+		}
 	}
 
-	statusCode := docResp.Inspect().Response.StatusCode
-	if statusCode == http.StatusNotFound {
-		c.JSON(http.StatusNotFound, gin.H{"error": "document not found"})
-		return
-	}
-	if statusCode >= 400 {
-		log.Warnf("unable to get document %s: %s", docId, docResp.Inspect().Response.Status())
-		c.JSON(http.StatusInternalServerError, internalServerError)
-		return
-	}
+	log.Errorf("unable to fetch indexed document %s", id)
+	c.JSON(http.StatusInternalServerError, internalServerError)
+	return nil
+}
 
-	c.JSON(http.StatusOK, docResp.Source)
+func (s *Server) handleGetDocument(c *gin.Context) {
+	if doc := s.indexedDocument(c); doc != nil {
+		c.JSON(http.StatusOK, doc.Source)
+	}
 }
 
 func (s *Server) handleGetDocuments(c *gin.Context) {

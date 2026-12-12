@@ -82,7 +82,7 @@ func TestExport_FilterWiring(t *testing.T) {
 		}
 	})
 
-	payload := `{"companies":["Swisscom"],"passphrase":"correct horse"}`
+	payload := `{"companies":["Swisscom"],"hasBarcode":false,"passphrase":"correct horse"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/export", strings.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -100,6 +100,7 @@ func TestExport_FilterWiring(t *testing.T) {
 	filterJSON, _ := json.Marshal(filters)
 	assert.Contains(t, string(filterJSON), "Swisscom")
 	assert.Contains(t, string(filterJSON), "company.name.keyword")
+	assert.Contains(t, string(filterJSON), `"must_not":{"exists":{"field":"barcode"}}`)
 }
 
 // TestExport_DecryptAndVerifyManifest exercises the full happy path: the

@@ -394,6 +394,7 @@ func (s *Server) retrievePage(ctx context.Context, hit exportHit) retrievedPage 
 		return retrievedPage{}
 	}
 
+	defer closeStorageReader(page.Reader)
 	data, err := io.ReadAll(page.Reader)
 	if err != nil {
 		log.Warnf("export: unable to read page scan=%s seq=%d: %v", scanID, seq, err)
