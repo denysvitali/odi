@@ -27,7 +27,7 @@ type pageIndexer interface {
 // A successful index keeps the reservation; a failed storage or indexing stage
 // releases it so a later attempt can retry. Stored blobs survive index failures
 // because the index request may have committed before its response was lost.
-func processLocalPage(ctx context.Context, idx pageIndexer, storage model.Storer, page models.ScannedPage) (err error) {
+func processLocalPage(ctx context.Context, idx pageIndexer, storage model.Storer, page models.ScannedPage) error {
 	pageData, err := io.ReadAll(page.Reader)
 	if err != nil {
 		return fmt.Errorf("read page scan=%s seq=%d: %w", page.ScanID, page.SequenceID, err)
@@ -43,10 +43,11 @@ func processLocalPage(ctx context.Context, idx pageIndexer, storage model.Storer
 		return nil
 	}
 
-	// Only release a reservation we own, and keep the original stage error even
-	// if cleanup fails. Detached cleanup still has a bounded lifetime.
+	// Track success explicitly so cleanup also runs when a stage panics and
+	// the worker recovers. Detached cleanup still has a bounded lifetime.
+	indexed := false
 	defer func() {
-		if err == nil {
+		if indexed {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -84,5 +85,6 @@ func processLocalPage(ctx context.Context, idx pageIndexer, storage model.Storer
 		}
 		return fmt.Errorf("index page scan=%s seq=%d: %w", page.ScanID, page.SequenceID, err)
 	}
+	indexed = true
 	return nil
 }

@@ -77,34 +77,36 @@ func withRetry(ctx context.Context, op func() error) error {
 	return err
 }
 
-func (b *B2) Store(ctx context.Context, page models.ScannedPage) (err error) {
+func (b *B2) Store(ctx context.Context, page models.ScannedPage) error {
 	if err := validateScanID(page.ScanID); err != nil {
 		return err
 	}
-	key := fileName(page.ScanID, page.SequenceID)
+	return b.put(ctx, fileName(page.ScanID, page.SequenceID), page.ScanTime, page.Reader)
+}
 
+func (b *B2) put(ctx context.Context, key string, modTime time.Time, reader io.ReadSeeker) error {
 	if b.crypt != nil {
-		page.Reader, err = b.crypt.Encrypt(page.Reader)
+		encrypted, err := b.crypt.Encrypt(reader)
 		if err != nil {
-			return fmt.Errorf("encrypt page %s: %w", key, err)
+			return fmt.Errorf("encrypt object %s: %w", key, err)
 		}
+		reader = encrypted
 	}
 
-	fileSize, err := page.Reader.Seek(0, io.SeekEnd)
+	fileSize, err := reader.Seek(0, io.SeekEnd)
 	if err != nil {
-		return fmt.Errorf("seek end for page %s: %w", key, err)
+		return fmt.Errorf("seek end for object %s: %w", key, err)
 	}
-	_, err = page.Reader.Seek(0, io.SeekStart)
-	if err != nil {
-		return fmt.Errorf("seek start for page %s: %w", key, err)
-	}
-
+	src := rclone.NewSourceFile(b.bucketName, key, modTime, fileSize)
 	return withRetry(ctx, func() error {
-		obj, err := b.b2FS.Put(ctx, page.Reader, b.toStorageFile(page, fileSize), &fs.RangeOption{Start: 0, End: fileSize})
-		if err != nil {
+		// A failed Put may have consumed part or all of the payload. Replay
+		// the same bytes, including the original ciphertext, on every attempt.
+		if _, err := reader.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("rewind object %s: %w", key, err)
+		}
+		if _, err := b.b2FS.Put(ctx, reader, src, &fs.RangeOption{Start: 0, End: fileSize}); err != nil {
 			return fmt.Errorf("put object %s to bucket %s: %w", key, b.bucketName, err)
 		}
-		log.Debugf("obj=%+v", obj)
 		return nil
 	})
 }
@@ -115,15 +117,6 @@ func fileName(scanID string, sequenceNumber int) string {
 
 func thumbnailKey(scanID string, sequenceNumber int) string {
 	return fmt.Sprintf("%s/%d_thumb.jpg", scanID, sequenceNumber)
-}
-
-func (b *B2) toStorageFile(page models.ScannedPage, fileSize int64) fs.ObjectInfo {
-	return rclone.NewSourceFile(
-		b.bucketName,
-		fileName(page.ScanID, page.SequenceID),
-		page.ScanTime,
-		fileSize,
-	)
 }
 
 func (b *B2) Retrieve(ctx context.Context, scanID string, sequenceId int) (*models.ScannedPage, error) {
@@ -196,48 +189,12 @@ func (b *B2) StoreThumbnail(ctx context.Context, scanID string, sequenceId int, 
 	}
 	key := thumbnailKey(scanID, sequenceId)
 
-	// Read into buffer since we need file size and reader may not be seekable
-	var buf bytes.Buffer
-	_, err := io.Copy(&buf, reader)
+	// Thumbnail sources need not support seeking.
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return fmt.Errorf("read thumbnail %s into buffer: %w", key, err)
 	}
-	fileSize := int64(buf.Len())
-
-	var readerToStore io.Reader = bytes.NewReader(buf.Bytes())
-	if b.crypt != nil {
-		// Encrypt from a fresh reader so the entire buffer is consumed.
-		encryptedReader, err := b.crypt.Encrypt(bytes.NewReader(buf.Bytes()))
-		if err != nil {
-			return fmt.Errorf("encrypt thumbnail %s: %w", key, err)
-		}
-		encryptedSize, err := encryptedReader.Seek(0, io.SeekEnd)
-		if err != nil {
-			return fmt.Errorf("seek encrypted thumbnail %s: %w", key, err)
-		}
-		_, err = encryptedReader.Seek(0, io.SeekStart)
-		if err != nil {
-			return fmt.Errorf("rewind encrypted thumbnail %s: %w", key, err)
-		}
-		readerToStore = encryptedReader
-		fileSize = encryptedSize
-	}
-
-	obj, err := b.b2FS.Put(ctx, readerToStore, b.toThumbnailStorageFile(scanID, sequenceId, fileSize), &fs.RangeOption{Start: 0, End: fileSize})
-	if err != nil {
-		return fmt.Errorf("put thumbnail %s to bucket %s: %w", key, b.bucketName, err)
-	}
-	log.Debugf("thumbnail obj=%+v", obj)
-	return nil
-}
-
-func (b *B2) toThumbnailStorageFile(scanID string, sequenceId int, fileSize int64) fs.ObjectInfo {
-	return rclone.NewSourceFile(
-		b.bucketName,
-		thumbnailKey(scanID, sequenceId),
-		time.Now(),
-		fileSize,
-	)
+	return b.put(ctx, key, time.Now(), bytes.NewReader(data))
 }
 
 // RetrieveThumbnail retrieves a thumbnail image

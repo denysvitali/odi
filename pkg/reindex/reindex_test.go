@@ -130,9 +130,19 @@ func TestRunClosesRetrievedReaderOnAllReadPaths(t *testing.T) {
 }
 func TestRunReindexesBlobWithExistingOwnedReservation(t *testing.T) {
 	idx := &mockIndexer{duplicates: map[string]string{"scan_1": "scan_1"}}
-	result := Run(context.Background(), &mockStorage{pages: map[string][]byte{"scan_1": []byte("synthetic")}}, idx, []models.ScannedPage{{ScanID: "scan", SequenceID: 1}}, nil)
+	storage := &mockStorage{pages: map[string][]byte{"scan_1": []byte("synthetic")}}
+	pages := []models.ScannedPage{{ScanID: "scan", SequenceID: 1}}
+	result := Run(t.Context(), storage, idx, pages, nil)
 	require.Equal(t, Result{Total: 1, Processed: 1}, result)
 	require.Equal(t, []string{"scan_1"}, idx.indexed)
+
+	indexErr := errors.New("synthetic index failure")
+	idx.indexErrs = map[string]error{"scan_1": indexErr}
+	result = Run(t.Context(), storage, idx, pages, func(event PageResult, _ Result) {
+		require.ErrorIs(t, event.Error, indexErr)
+	})
+	require.Equal(t, Result{Total: 1, Failed: 1}, result)
+	require.Empty(t, idx.released)
 }
 
 type cancelingIndexer struct {
@@ -160,4 +170,16 @@ func TestRunCleansReservationAfterCancellation(t *testing.T) {
 	require.NoError(t, idx.cleanupErr)
 	require.True(t, idx.cleanupDeadline)
 	require.Equal(t, []string{"scan_1"}, idx.released)
+}
+
+func TestRunKeepsExistingReservationAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	idx := &cancelingIndexer{cancel: cancel}
+	idx.duplicates = map[string]string{"scan_1": "scan_1"}
+	storage := &mockStorage{pages: map[string][]byte{"scan_1": []byte("synthetic")}}
+	result := Run(ctx, storage, idx, []models.ScannedPage{{ScanID: "scan", SequenceID: 1}}, nil)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Equal(t, Result{Total: 1, Failed: 1}, result)
+	require.Empty(t, idx.released)
 }

@@ -144,6 +144,53 @@ func TestLocalPipelineStages(t *testing.T) {
 	}
 }
 
+func TestLocalPipelinePanicAllowsRetry(t *testing.T) {
+	for _, stage := range []string{"store", "index"} {
+		t.Run(stage, func(t *testing.T) {
+			held, indexed := false, false
+			releases := 0
+			idx := pipelineIndexer{
+				reserve: func(context.Context, string, string) (indexer.ContentDigestReservation, error) {
+					if held {
+						return indexer.ContentDigestReservation{ExistingDocumentID: "scan_1"}, nil
+					}
+					held = true
+					return indexer.ContentDigestReservation{Reserved: true}, nil
+				},
+				release: func(context.Context, string, string) error {
+					releases++
+					held = false
+					return nil
+				},
+				index: func(context.Context, models.ScannedPage) error {
+					if stage == "index" && releases == 0 {
+						panic(stage)
+					}
+					indexed = true
+					return nil
+				},
+			}
+			store := pipelineStorage(func(context.Context, models.ScannedPage) error {
+				if stage == "store" && releases == 0 {
+					panic(stage)
+				}
+				return nil
+			})
+			run := func() error {
+				return processLocalPage(t.Context(), idx, store, models.ScannedPage{
+					Reader: bytes.NewReader([]byte("synthetic")), ScanID: "scan", SequenceID: 1,
+				})
+			}
+			require.PanicsWithValue(t, stage, func() { _ = run() })
+			require.Equal(t, 1, releases)
+			require.NoError(t, run())
+			require.True(t, indexed)
+			require.True(t, held)
+			require.Equal(t, 1, releases)
+		})
+	}
+}
+
 type failingPageReader struct{ err error }
 
 func (r failingPageReader) Read([]byte) (int, error)       { return 0, r.err }

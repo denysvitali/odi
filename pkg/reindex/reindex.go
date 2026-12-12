@@ -78,11 +78,15 @@ func Run(ctx context.Context, storage model.Retriever, idx Indexer, pages []mode
 		}
 
 		if err := idx.Index(ctx, *page); err != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			releaseErr := idx.ReleaseContentDigest(cleanupCtx, page.ContentDigest, page.ID())
-			cancel()
-			if releaseErr != nil {
-				err = errors.Join(err, fmt.Errorf("release content digest: %w", releaseErr))
+			// A previous successful index may already own the same digest.
+			// Only roll back a reservation created by this attempt.
+			if reservation.Reserved {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				releaseErr := idx.ReleaseContentDigest(cleanupCtx, page.ContentDigest, page.ID())
+				cancel()
+				if releaseErr != nil {
+					err = errors.Join(err, fmt.Errorf("release content digest: %w", releaseErr))
+				}
 			}
 			result.Failed++
 			emit(progress, PageResult{Page: *page, Status: "failed", Error: fmt.Errorf("index page: %w", err)}, result)
