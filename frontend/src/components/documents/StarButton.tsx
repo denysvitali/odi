@@ -8,6 +8,8 @@ export function StarButton({ id, ...props }: { id: string } & ActionIconProps) {
     <ActionIcon
       variant="subtle"
       color={starred ? 'yellow' : 'gray'}
+      c={starred ? 'light-dark(#b66b00,#ffc64b)' : 'dimmed'}
+      size="lg"
       aria-label={starred ? 'Unstar document' : 'Star document'}
       aria-pressed={starred}
       onClick={(e) => {
@@ -16,7 +18,7 @@ export function StarButton({ id, ...props }: { id: string } & ActionIconProps) {
       }}
       {...props}
     >
-      {starred ? <IconStarFilled size={16} /> : <IconStar size={16} />}
+      {starred ? <IconStarFilled size={18} /> : <IconStar size={18} />}
     </ActionIcon>
   )
 }

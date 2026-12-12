@@ -40,14 +40,17 @@ describe('SearchPage', () => {
       })
     renderWithApp(<SearchPage />, '/?q=tax&docTypes=invoice')
     expect(await screen.findByRole('heading', { name: '2 results' })).toBeInTheDocument()
-    expect(search).toHaveBeenCalledWith({
-      searchTerm: 'tax',
-      filters: { docTypes: ['invoice'] },
-      size: 24
-    })
+    expect(search).toHaveBeenCalledWith(
+      {
+        searchTerm: 'tax',
+        filters: { docTypes: ['invoice'] },
+        size: 24
+      },
+      expect.any(AbortSignal)
+    )
     await userEvent.click(screen.getByRole('button', { name: 'Load more documents' }))
     expect(await screen.findByText('Second')).toBeInTheDocument()
-    expect(search).toHaveBeenLastCalledWith({ scrollId: 'cursor' })
+    expect(search).toHaveBeenLastCalledWith({ scrollId: 'cursor' }, expect.any(AbortSignal))
   })
 
   it('surfaces a retryable error instead of an empty state', async () => {

@@ -5,7 +5,8 @@ export const GO_TARGETS: Record<string, { path: string; label: string }> = {
   h: { path: '/', label: 'Search' },
   d: { path: '/documents', label: 'All documents' },
   f: { path: '/favorites', label: 'Favorites' },
-  u: { path: '/upload', label: 'Upload' }
+  u: { path: '/upload', label: 'Upload' },
+  s: { path: '/shares', label: 'Shares' }
 }
 
 function isTyping(target: EventTarget | null) {
@@ -20,7 +21,19 @@ export function useGoShortcuts(navigate: NavigateFunction) {
   useEffect(() => {
     let armedUntil = 0
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target)) return
+      if (
+        e.defaultPrevented ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.isComposing ||
+        e.repeat ||
+        isTyping(e.target) ||
+        document.querySelector('[role="dialog"]')
+      ) {
+        armedUntil = 0
+        return
+      }
       const key = e.key.toLowerCase()
       if (Date.now() < armedUntil && GO_TARGETS[key]) {
         armedUntil = 0

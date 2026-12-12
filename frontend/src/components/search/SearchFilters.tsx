@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Button,
   Checkbox,
@@ -10,6 +10,7 @@ import {
   TextInput
 } from '@mantine/core'
 import { useDebouncedCallback } from '@mantine/hooks'
+import { IconChevronDown, IconChevronUp } from '@tabler/icons-react'
 import type { SearchFilters as Filters } from '@/api/client'
 import type { Bucket, Facets } from '@/hooks/queries'
 import { countFilters } from '@/lib/archiveSearch'
@@ -19,76 +20,60 @@ interface Props {
   filters: Filters
   facets?: Facets
   onChange: (next: Filters) => void
+  /** Draft forms can update on every keystroke without issuing a network request. */
+  immediateTitle?: boolean
 }
 
-/** Keep selected values visible even when the current result set no longer contains them. */
-function withSelected(buckets: Bucket[] = [], selected: string[] = []): Bucket[] {
-  return [
-    ...buckets,
-    ...selected.filter((k) => !buckets.some((b) => b.key === k)).map((key) => ({ key, count: 0 }))
-  ]
-}
-
-export function SearchFilters({ filters, facets, onChange }: Props) {
+export function SearchFilters({ filters, facets, onChange, immediateTitle }: Props) {
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch })
-  const companies = withSelected(facets?.companies, filters.companies)
-  const docTypes = withSelected(facets?.docTypes, filters.docTypes)
-  const tags = withSelected(facets?.tags, filters.tags)
-  const active = countFilters(filters)
+  const title = filters.titleFilter ?? ''
+  const [local, setLocal] = useState(title)
+  const [synced, setSynced] = useState(title)
+  const setTitle = (v: string) => set({ titleFilter: v.trim() || undefined })
+  const commit = useDebouncedCallback(setTitle, 400)
+
+  // An external title change (including removing a filter pill) supersedes pending edits.
+  useEffect(() => () => commit.cancel(), [title, commit])
+  if (title !== synced) {
+    setSynced(title)
+    if (local.trim() !== title) setLocal(title)
+  }
 
   return (
     <Stack gap="lg">
       <Group justify="space-between">
-        <Text fw={600} size="sm">
+        <Text fw={700} size="md">
           Filters
         </Text>
-        {active > 0 && (
-          <Button size="compact-xs" variant="subtle" onClick={() => onChange({})}>
+        {(countFilters(filters) > 0 || local.trim()) && (
+          <Button
+            size="compact-xs"
+            variant="subtle"
+            onClick={() => {
+              commit.cancel()
+              setLocal('')
+              onChange({})
+            }}
+          >
             Clear all
           </Button>
         )}
       </Group>
 
-      {docTypes.length > 0 && (
-        <Section label="Type">
-          <ChipList
-            buckets={docTypes}
-            value={filters.docTypes ?? []}
-            onChange={(v) => set({ docTypes: v.length ? v : undefined })}
-          />
-        </Section>
-      )}
+      <FacetList
+        label="Type"
+        buckets={facets?.docTypes}
+        value={filters.docTypes}
+        onChange={(docTypes) => set({ docTypes })}
+      />
 
-      {companies.length > 0 && (
-        <Section label="Company">
-          <Checkbox.Group
-            value={filters.companies ?? []}
-            onChange={(v) => set({ companies: v.length ? v : undefined })}
-          >
-            <Stack gap={6}>
-              {companies.map((b) => (
-                <Checkbox
-                  key={b.key}
-                  value={b.key}
-                  size="xs"
-                  label={
-                    <Group gap={6} wrap="nowrap">
-                      <Text size="xs" lineClamp={1}>
-                        {b.key}
-                      </Text>
-                      {b.count > 0 && (
-                        <Text size="xs" c="dimmed">
-                          {b.count}
-                        </Text>
-                      )}
-                    </Group>
-                  }
-                />
-              ))}
-            </Stack>
-          </Checkbox.Group>
-        </Section>
-      )}
+      <FacetList
+        label="Company"
+        buckets={facets?.companies}
+        value={filters.companies}
+        onChange={(companies) => set({ companies })}
+        checkboxes
+      />
 
       <Section label="Date">
         <DateRangeFields
@@ -103,6 +88,7 @@ export function SearchFilters({ filters, facets, onChange }: Props) {
         <SegmentedControl
           size="xs"
           fullWidth
+          styles={{ label: { paddingInline: 2, paddingBlock: 5 } }}
           aria-label="Barcode presence"
           value={filters.hasBarcode === undefined ? 'any' : String(filters.hasBarcode)}
           onChange={(v) => set({ hasBarcode: v === 'any' ? undefined : v === 'true' })}
@@ -120,29 +106,34 @@ export function SearchFilters({ filters, facets, onChange }: Props) {
       </Section>
 
       <Section label="Title">
-        <TitleFilter
-          value={filters.titleFilter ?? ''}
-          onChange={(v) => set({ titleFilter: v || undefined })}
+        <TextInput
+          size="sm"
+          aria-label="Document title"
+          placeholder="Title contains…"
+          value={local}
+          onChange={(e) => {
+            const next = e.currentTarget.value
+            setLocal(next)
+            if (immediateTitle) setTitle(next)
+            else commit(next)
+          }}
         />
       </Section>
 
-      {tags.length > 0 && (
-        <Section label="Tags">
-          <ChipList
-            buckets={tags}
-            value={filters.tags ?? []}
-            onChange={(v) => set({ tags: v.length ? v : undefined })}
-          />
-        </Section>
-      )}
+      <FacetList
+        label="Tags"
+        buckets={facets?.tags}
+        value={filters.tags}
+        onChange={(tags) => set({ tags })}
+      />
     </Stack>
   )
 }
 
 function Section({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div>
-      <Text size="xs" fw={500} c="dimmed" tt="uppercase" mb={6}>
+    <div role="group" aria-label={label}>
+      <Text size="sm" fw={600} mb="xs">
         {label}
       </Text>
       {children}
@@ -150,49 +141,101 @@ function Section({ label, children }: { label: string; children: React.ReactNode
   )
 }
 
-function ChipList({
-  buckets,
-  value,
+const VISIBLE = 5
+
+function FacetList({
+  label,
+  buckets = [],
+  value = [],
+  checkboxes,
   onChange
 }: {
-  buckets: Bucket[]
-  value: string[]
-  onChange: (v: string[]) => void
+  label: string
+  buckets?: Bucket[]
+  value?: string[]
+  checkboxes?: boolean
+  onChange: (v: string[] | undefined) => void
 }) {
+  const [expanded, setExpanded] = useState(false)
+  // A selected option must remain removable even outside the top buckets or after a refresh.
+  const all = [
+    ...buckets,
+    ...value.filter((k) => !buckets.some((b) => b.key === k)).map((key) => ({ key, count: 0 }))
+  ]
+  if (!all.length) return null
+  const collapsed = all.filter((b, i) => i < VISIBLE || value.includes(b.key))
+  const visible = expanded ? all : collapsed
+  const hidden = all.length - collapsed.length
+  const change = (next: string[]) => onChange(next.length ? next : undefined)
   return (
-    <Chip.Group multiple value={value} onChange={onChange}>
-      <Group gap={6}>
-        {buckets.map((b) => (
-          <Chip key={b.key} value={b.key} size="xs" tt="capitalize">
-            {b.key}
-            {b.count > 0 ? ` ${b.count}` : ''}
-          </Chip>
-        ))}
-      </Group>
-    </Chip.Group>
-  )
-}
-
-/** Debounced so typing doesn't fire a search per keystroke. */
-function TitleFilter({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [local, setLocal] = useState(value)
-  const [synced, setSynced] = useState(value)
-  const commit = useDebouncedCallback(onChange, 400)
-  // Adopt external changes (e.g. "Clear all") without clobbering in-progress typing.
-  if (value !== synced) {
-    setSynced(value)
-    if (local.trim() !== value) setLocal(value)
-  }
-  return (
-    <TextInput
-      size="xs"
-      aria-label="Document title"
-      placeholder="Title contains…"
-      value={local}
-      onChange={(e) => {
-        setLocal(e.currentTarget.value)
-        commit(e.currentTarget.value.trim())
-      }}
-    />
+    <Section label={label}>
+      {checkboxes ? (
+        <Checkbox.Group value={value} onChange={change}>
+          <Stack gap="xs">
+            {visible.map(({ key, count }) => (
+              <Checkbox
+                key={key}
+                value={key}
+                size="xs"
+                radius={4}
+                styles={{ labelWrapper: { minWidth: 0, flex: 1 } }}
+                label={
+                  <Group gap={6} wrap="nowrap" justify="space-between">
+                    <Text
+                      span
+                      size="sm"
+                      lineClamp={2}
+                      title={key}
+                      style={{ overflowWrap: 'anywhere' }}
+                    >
+                      {key}
+                    </Text>
+                    {count > 0 && (
+                      <Text span size="xs" c="dimmed">
+                        {count}
+                      </Text>
+                    )}
+                  </Group>
+                }
+              />
+            ))}
+          </Stack>
+        </Checkbox.Group>
+      ) : (
+        <Chip.Group multiple value={value} onChange={change}>
+          <Group gap={6}>
+            {visible.map(({ key, count }) => (
+              <Chip
+                key={key}
+                value={key}
+                size="xs"
+                tt="capitalize"
+                styles={{
+                  root: { maxWidth: '100%' },
+                  label: { maxWidth: '100%', height: 'auto', minHeight: 27, paddingInline: 10 }
+                }}
+              >
+                <Text inherit span truncate title={key}>
+                  {key}
+                  {count > 0 ? ` ${count}` : ''}
+                </Text>
+              </Chip>
+            ))}
+          </Group>
+        </Chip.Group>
+      )}
+      {hidden > 0 && (
+        <Button
+          size="compact-xs"
+          mt="xs"
+          variant="subtle"
+          aria-expanded={expanded}
+          rightSection={expanded ? <IconChevronUp size={14} /> : <IconChevronDown size={14} />}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? 'Show less' : `Show ${hidden} more`}
+        </Button>
+      )}
+    </Section>
   )
 }

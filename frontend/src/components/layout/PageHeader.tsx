@@ -13,11 +13,13 @@ export function PageHeader({
 }) {
   useDocumentTitle(`${title} · ODI`)
   return (
-    <Group justify="space-between" align="flex-end" mb="md" gap="sm">
+    <Group justify="space-between" align="center" mb="lg" gap="sm">
       <div>
-        <Title order={2}>{title}</Title>
+        <Title order={1} size="1.9rem">
+          {title}
+        </Title>
         {description && (
-          <Text c="dimmed" size="sm">
+          <Text c="dimmed" mt={4} size="sm">
             {description}
           </Text>
         )}

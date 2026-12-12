@@ -17,6 +17,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@fontsource-variable/dm-sans": "^5.3.1",
     "@mantine/core": "^9.8.2",
     "@mantine/dates": "^9.8.2",
     "@mantine/dropzone": "^9.8.2",

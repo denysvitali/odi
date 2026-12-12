@@ -42,6 +42,50 @@ describe('DocumentDrawer', () => {
     await waitFor(() => expect(router.state.location.search).toBe('?q=x'))
   })
 
+  it('loads related scans only on demand and resets the viewer while keeping search filters', async () => {
+    vi.spyOn(api, 'getDocumentDetails').mockImplementation(async (id) => ({
+      id,
+      title: id === 'a_1' ? 'Statement' : 'Prior statement'
+    }))
+    const related = vi.spyOn(api, 'getSimilarDocuments').mockResolvedValue({
+      documents: [{ id: 'b_1', title: 'Earlier statement', company: 'Example' }]
+    })
+    const { router } = renderWithApp(<DocumentDrawer />, '/?q=tax&doc=a_1')
+    const tab = await screen.findByRole('tab', { name: 'Related' })
+    expect(related).not.toHaveBeenCalled()
+    await userEvent.click(tab)
+    const result = await screen.findByRole('button', { name: /Earlier statement/ })
+    expect(related).toHaveBeenCalledWith('a_1', expect.any(AbortSignal))
+    result.focus()
+    await userEvent.keyboard('{Enter}')
+    expect(await screen.findByText('Prior statement')).toBeInTheDocument()
+    expect(router.state.location.search).toBe('?q=tax&doc=b_1')
+    expect(screen.getByRole('dialog')).toHaveFocus()
+    expect(screen.getByRole('tab', { name: 'Summary' })).toHaveAttribute('aria-selected', 'true')
+    expect(related).toHaveBeenCalledTimes(1)
+  })
+
+  it('recovers from a related document lookup failure without losing document details', async () => {
+    vi.spyOn(api, 'getDocumentDetails').mockResolvedValue({ id: 'a_1', title: 'Statement' })
+    vi.spyOn(api, 'getSimilarDocuments')
+      .mockRejectedValueOnce(new Error('Unavailable'))
+      .mockResolvedValue({ documents: [] })
+    renderWithApp(<DocumentDrawer />, '/documents?doc=a_1')
+    await userEvent.click(await screen.findByRole('tab', { name: 'Related' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load related documents')
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText(/No similar documents/)).toBeInTheDocument()
+    expect(screen.getByText('Statement')).toBeInTheDocument()
+  })
+
+  it('copies a direct document link without search terms or private filters', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(api, 'getDocumentDetails').mockResolvedValue({ id: 'a_1', title: 'Statement' })
+    renderWithApp(<DocumentDrawer />, '/?q=tax&companies=Example&doc=a_1')
+    await user.click(await screen.findByRole('button', { name: 'Copy link' }))
+    expect(await navigator.clipboard.readText()).toBe(window.location.origin + '/documents?doc=a_1')
+  })
+
   it('shows a retryable error', async () => {
     const details = vi.spyOn(api, 'getDocumentDetails').mockRejectedValueOnce(new Error('Gone'))
     renderWithApp(<DocumentDrawer />, '/?doc=scan_1')

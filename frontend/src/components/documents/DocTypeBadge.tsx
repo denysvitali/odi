@@ -11,7 +11,7 @@ export function docTypeColor(type: string) {
 export function DocTypeBadge({ type }: { type?: string }) {
   if (!type?.trim()) return null
   return (
-    <Badge size="sm" variant="light" color={docTypeColor(type)} tt="capitalize">
+    <Badge size="md" fw={600} variant="light" color={docTypeColor(type)} tt="capitalize">
       {type}
     </Badge>
   )

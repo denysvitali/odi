@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { uploadFiles } from '../upload'
+import { MAX_CHUNK_BYTES, uploadFiles } from '../upload'
 import { STORAGE_KEYS } from '../constants'
 
 class FakeXhr extends EventTarget {
@@ -49,6 +49,50 @@ describe('uploadFiles', () => {
     FakeXhr.instances[1].respond()
     const result = await task
     expect(result.processed).toBe(2)
+  })
+
+  it('continues after an all-duplicate chunk and preserves IDs when splitting by size', async () => {
+    const large = page()
+    Object.defineProperty(large, 'size', { value: MAX_CHUNK_BYTES })
+    const onProgress = vi.fn()
+    const onAttempt = vi.fn()
+    const task = uploadFiles([page(), large], { onProgress, onAttempt })
+    const first = FakeXhr.instances[0]
+    const body = first.send.mock.calls[0][0] as FormData
+    expect(body.getAll('files')).toHaveLength(1)
+    first.responseText = JSON.stringify({
+      processed: 0,
+      duplicates: 1,
+      failed: 0,
+      pages: [{ sequenceID: 1, status: 'duplicate', duplicateOf: 'existing_1' }]
+    })
+    first.respond(409)
+    await vi.waitFor(() => expect(FakeXhr.instances).toHaveLength(2))
+    const second = FakeXhr.instances[1]
+    const next = second.send.mock.calls[0][0] as FormData
+    expect(next.get('scanID')).toBe(body.get('scanID'))
+    expect(next.get('sequenceOffset')).toBe('1')
+    expect(onAttempt).toHaveBeenLastCalledWith(1)
+    second.upload.dispatchEvent(
+      new ProgressEvent('progress', { lengthComputable: true, loaded: 20, total: 40 })
+    )
+    expect(onProgress).toHaveBeenLastCalledWith(50)
+    second.respond()
+    expect(await task).toMatchObject({ duplicates: 1, processed: 1, scanID: body.get('scanID') })
+    expect(onProgress).toHaveBeenLastCalledWith(100)
+  })
+
+  it('rejects oversized pages before starting any requests', async () => {
+    const large = page()
+    Object.defineProperty(large, 'size', { value: MAX_CHUNK_BYTES + 1 })
+    await expect(uploadFiles([page(), large])).rejects.toThrow('199 MiB')
+    expect(FakeXhr.instances).toHaveLength(0)
+  })
+
+  it('rejects unrelated 409 conflicts', async () => {
+    const task = uploadFiles([page()])
+    FakeXhr.instances[0].respond(409)
+    await expect(task).rejects.toThrow('Upload conflict')
   })
 
   it('stops on abort without retrying', async () => {

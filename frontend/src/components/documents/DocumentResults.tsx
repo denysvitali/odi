@@ -13,11 +13,12 @@ import {
   Skeleton,
   Stack,
   Text,
+  ThemeIcon,
   Tooltip,
   UnstyledButton
 } from '@mantine/core'
 import { useIntersection } from '@mantine/hooks'
-import { IconArrowsSort, IconCheck, IconLayoutGrid, IconList } from '@tabler/icons-react'
+import { IconArrowsSort, IconCheck, IconLayoutGrid, IconList, IconFiles } from '@tabler/icons-react'
 import { Link } from 'react-router'
 import { useDocumentDrawer } from '@/hooks/useDocumentDrawer'
 import { documentCompany, documentDate, documentTitle } from '@/lib/document'
@@ -41,7 +42,7 @@ const SORTS: { value: Sort; label: string }[] = [
 export interface DocumentResultsProps {
   documents: Document[]
   loading?: boolean
-  error?: string | null
+  error?: ReactNode
   onRetry?: () => void
   hasMore?: boolean
   loadingMore?: boolean
@@ -82,7 +83,7 @@ export function DocumentResults({
     <Stack gap="sm">
       {(title || actions || !bare) && (
         <Group justify="space-between" align="flex-end" gap="xs">
-          <div>{title}</div>
+          <div style={{ maxWidth: '100%' }}>{title}</div>
           <Group gap="xs">
             {actions}
             {!bare && (
@@ -153,7 +154,7 @@ export function DocumentResults({
         </Card>
       )}
 
-      {hasMore && !loading && (
+      {hasMore && !loading && !error && (
         <LoadMore infinite={infinite} loading={!!loadingMore} onLoadMore={onLoadMore} />
       )}
     </Stack>
@@ -208,21 +209,28 @@ function LoadMore({
 
 function EmptyState({ title, message, action }: NonNullable<DocumentResultsProps['empty']>) {
   return (
-    <Stack align="center" gap={6} py="xl" ta="center">
-      <Text fw={500}>{title}</Text>
-      {message && (
-        <Text size="sm" c="dimmed" maw={380}>
-          {message}
+    <Card withBorder py={42} px="md">
+      <Stack align="center" gap={6} ta="center" style={{ overflowWrap: 'anywhere' }}>
+        <ThemeIcon size={56} radius="xl" variant="light" mb="xs">
+          <IconFiles size={30} stroke={1.5} />
+        </ThemeIcon>
+        <Text fw={650} size="lg">
+          {title}
         </Text>
-      )}
-      {action}
-    </Stack>
+        {message && (
+          <Text size="sm" c="dimmed" maw={380}>
+            {message}
+          </Text>
+        )}
+        {action}
+      </Stack>
+    </Card>
   )
 }
 
 export const emptyActions = {
   upload: (
-    <Button component={Link} to="/upload" size="xs" mt="xs">
+    <Button component={Link} to="/upload" size="sm" mt="xs">
       Upload documents
     </Button>
   ),
@@ -257,8 +265,8 @@ function ListItem(props: ItemProps) {
       data-selected={selected || undefined}
       wrap="nowrap"
       gap="sm"
-      px="sm"
-      py={8}
+      px={{ base: 'sm', sm: 'md' }}
+      py={12}
     >
       {selection && (
         <Checkbox
@@ -267,15 +275,19 @@ function ListItem(props: ItemProps) {
           aria-label={`Select ${title}`}
         />
       )}
-      <UnstyledButton onClick={onClick} className={classes.main}>
+      <UnstyledButton
+        onClick={onClick}
+        className={classes.main}
+        aria-pressed={selection ? selected : undefined}
+      >
         <Group wrap="nowrap" gap="sm">
-          <DocumentThumbnail id={doc._id} w={36} h={48} />
+          <DocumentThumbnail id={doc._id} w={40} h={50} docType={doc._source.docType} />
           <div style={{ minWidth: 0, flex: 1 }}>
-            <Text size="sm" fw={500} truncate className="document-title">
+            <Text size="sm" fz="0.94rem" fw={620} truncate className="document-title">
               {title}
             </Text>
             {meta && (
-              <Text size="xs" c="dimmed" truncate>
+              <Text size="xs" fz="0.81rem" c="dimmed" truncate mt={2}>
                 {meta}
               </Text>
             )}
@@ -287,9 +299,9 @@ function ListItem(props: ItemProps) {
           </div>
         </Group>
       </UnstyledButton>
-      <Group gap={6} wrap="nowrap" visibleFrom="xs">
+      <Group gap={6} wrap="nowrap" visibleFrom="xs" maw="42%">
         {tags.slice(0, 2).map((t) => (
-          <Text key={t} size="xs" c="dimmed">
+          <Text key={t} size="xs" c="dimmed" truncate>
             #{t}
           </Text>
         ))}
@@ -301,25 +313,46 @@ function ListItem(props: ItemProps) {
 }
 
 function GridItem(props: ItemProps) {
-  const { doc } = props
+  const { doc, selection } = props
   const { selected, onClick, meta, title } = useItem(props)
   return (
     <Card withBorder padding="xs" className={classes.card} data-selected={selected || undefined}>
-      <Card.Section>
-        <UnstyledButton onClick={onClick} w="100%" aria-label={title}>
-          <DocumentThumbnail id={doc._id} w="100%" h={180} radius="0" />
+      <Card.Section pos="relative">
+        {selection && (
+          <Checkbox
+            pos="absolute"
+            top={10}
+            left={10}
+            checked={selected}
+            onChange={() => selection.toggle(doc._id)}
+            aria-label={`Select ${title}`}
+          />
+        )}
+        <UnstyledButton
+          onClick={onClick}
+          w="100%"
+          aria-label={title}
+          aria-pressed={selection ? selected : undefined}
+        >
+          <DocumentThumbnail
+            id={doc._id}
+            w="100%"
+            h={180}
+            docType={doc._source.docType}
+            radius="0"
+          />
         </UnstyledButton>
       </Card.Section>
       <Group wrap="nowrap" gap={4} mt="xs" align="flex-start">
         <div style={{ minWidth: 0, flex: 1 }}>
-          <Text size="sm" fw={500} lineClamp={2} className="document-title">
+          <Text size="sm" fw={600} lineClamp={2} className="document-title">
             {title}
           </Text>
           <Text size="xs" c="dimmed" truncate>
             {meta}
           </Text>
         </div>
-        <StarButton id={doc._id} size="sm" />
+        <StarButton id={doc._id} size="md" />
       </Group>
     </Card>
   )

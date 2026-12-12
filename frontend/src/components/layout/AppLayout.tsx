@@ -1,10 +1,12 @@
-import { Suspense, useEffect, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import {
-  ActionIcon,
   AppShell,
   Badge,
+  Box,
   Burger,
+  Button,
   Center,
+  Divider,
   Group,
   Kbd,
   Loader,
@@ -12,16 +14,14 @@ import {
   ScrollArea,
   Stack,
   Text,
-  ThemeIcon,
   Tooltip,
   UnstyledButton,
   useComputedColorScheme,
   useMantineColorScheme
 } from '@mantine/core'
-import { useDisclosure, useHotkeys, useNetwork } from '@mantine/hooks'
+import { useDisclosure, useHotkeys, useMediaQuery, useNetwork } from '@mantine/hooks'
 import { spotlight } from '@mantine/spotlight'
 import {
-  IconFileSearch,
   IconFiles,
   IconKeyboard,
   IconLink,
@@ -42,56 +42,93 @@ import { DropOverlay } from './DropOverlay'
 import { ShortcutsModal } from './ShortcutsModal'
 import { useGoShortcuts } from './useGoShortcuts'
 
-const NAV = [
+const LIBRARY = [
   { to: '/', label: 'Search', icon: IconSearch, end: true },
   { to: '/documents', label: 'All documents', icon: IconFiles },
   { to: '/favorites', label: 'Favorites', icon: IconStar },
-  { to: '/upload', label: 'Upload', icon: IconUpload },
-  { to: '/chat', label: 'Ask', icon: IconMessageCircle }
+  { to: '/shares', label: 'Shares', icon: IconLink }
 ]
-const NAV_SECONDARY = [
-  { to: '/shares', label: 'Shares', icon: IconLink },
+const TOOLS = [
+  { to: '/chat', label: 'Ask your archive', icon: IconMessageCircle },
   { to: '/admin', label: 'Admin', icon: IconSettings }
 ]
 
 export function AppLayout() {
-  const [navOpen, nav] = useDisclosure(false)
+  const [navOpen, { toggle, close }] = useDisclosure(false)
   const [shortcutsOpen, shortcuts] = useDisclosure(false)
   const { pathname } = useLocation()
   const navigate = useNavigate()
   const favoriteCount = favorites.use().length
   const { online } = useNetwork()
+  const mobile = useMediaQuery('(width < 48em)')
+  const burger = useRef<HTMLButtonElement>(null)
+  const focusSearch = useRef(false)
+  const { setColorScheme } = useMantineColorScheme()
+  const dark = useComputedColorScheme('light') === 'dark'
 
   useEffect(() => {
-    nav.close()
-    shortcuts.close()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pathname])
+    if (pathname === '/' && !navOpen && focusSearch.current) {
+      focusSearch.current = false
+      document.querySelector<HTMLInputElement>('input[data-global-search]')?.focus()
+    }
+  }, [pathname, navOpen])
+
+  useEffect(() => {
+    close()
+  }, [pathname, close])
+
+  const showShortcuts = () => {
+    if (mobile && navOpen) {
+      close()
+      burger.current?.focus()
+    }
+    shortcuts.open()
+  }
 
   useHotkeys([
-    ['shift+?', shortcuts.open],
+    [
+      'shift+?',
+      () => {
+        if (!document.querySelector('[role="dialog"]')) showShortcuts()
+      }
+    ],
+    [
+      'Escape',
+      () => {
+        if (navOpen && !document.querySelector('[role="dialog"]')) {
+          close()
+          burger.current?.focus()
+        }
+      }
+    ],
     [
       '/',
       () => {
+        if (document.querySelector('[role="dialog"]')) return
+        close()
         const input = document.querySelector<HTMLInputElement>('input[data-global-search]')
-        if (input) input.focus()
-        else navigate('/')
+        if (input && !navOpen) input.focus()
+        else {
+          focusSearch.current = true
+          if (!input) navigate('/')
+        }
       }
     ]
   ])
   useGoShortcuts(navigate)
 
-  const link = (item: (typeof NAV)[number]) => (
+  const link = (item: (typeof LIBRARY)[number]) => (
     <NavLink
       key={item.to}
       component={RouterNavLink}
       to={item.to}
+      onClick={close}
       end={item.end}
       label={item.label}
-      leftSection={<item.icon size={18} stroke={1.6} />}
+      leftSection={<item.icon size={20} stroke={1.7} />}
       rightSection={
         item.to === '/favorites' && favoriteCount > 0 ? (
-          <Badge size="xs" variant="light" circle>
+          <Badge size="sm" variant="light" color="gray">
             {favoriteCount}
           </Badge>
         ) : undefined
@@ -101,59 +138,92 @@ export function AppLayout() {
 
   return (
     <AppShell
-      header={{ height: 56 }}
-      navbar={{ width: 220, breakpoint: 'sm', collapsed: { mobile: !navOpen } }}
-      padding="md"
+      header={{ height: { base: 62, sm: 72 } }}
+      navbar={{ width: 236, breakpoint: 'sm', collapsed: { mobile: !navOpen } }}
+      padding={{ base: 'sm', sm: 'lg', md: 30 }}
     >
       <AppShell.Header>
-        <Group h="100%" px="md" gap="sm" wrap="nowrap">
+        <Group h="100%" px={{ base: 'sm', sm: 'xl' }} gap="sm" wrap="nowrap">
           <Burger
+            ref={burger}
             opened={navOpen}
-            onClick={nav.toggle}
+            onClick={toggle}
             hiddenFrom="sm"
             size="sm"
+            aria-expanded={navOpen}
+            aria-controls="navigation"
             aria-label={navOpen ? 'Close navigation' : 'Open navigation'}
           />
-          <Link to="/" style={{ color: 'inherit', textDecoration: 'none' }} aria-label="ODI home">
-            <Group gap={6}>
-              <ThemeIcon size="md" radius="md" variant="filled">
-                <IconFileSearch size={16} />
-              </ThemeIcon>
-              <Text fw={700}>ODI</Text>
+          <Box w={{ sm: 222 }}>
+            <Link
+              to="/"
+              onClick={close}
+              style={{ color: 'inherit', textDecoration: 'none' }}
+              aria-label="ODI home"
+            >
+              <Group gap="xs" wrap="nowrap" w="fit-content">
+                <img src={import.meta.env.BASE_URL + 'odi.svg'} alt="" width={34} height={34} />
+                <Text size="1.45rem" fw={800} style={{ letterSpacing: '-0.04em' }}>
+                  ODI
+                </Text>
+              </Group>
+            </Link>
+          </Box>
+          <Group flex={1} gap="sm" wrap="nowrap" justify="space-between">
+            <SearchTrigger />
+            <Group gap="xs" wrap="nowrap">
+              {!online && (
+                <Tooltip label="You are offline">
+                  <IconWifiOff size={18} color="var(--mantine-color-red-6)" aria-label="Offline" />
+                </Tooltip>
+              )}
+              <Button
+                component={Link}
+                to="/upload"
+                onClick={close}
+                leftSection={<IconUpload size={17} />}
+              >
+                Upload
+              </Button>
             </Group>
-          </Link>
-          <SearchTrigger />
-          {!online && (
-            <Tooltip label="You are offline">
-              <IconWifiOff size={18} color="var(--mantine-color-red-6)" aria-label="Offline" />
-            </Tooltip>
-          )}
+          </Group>
         </Group>
       </AppShell.Header>
 
-      <AppShell.Navbar p="xs" aria-label="Primary">
+      <AppShell.Navbar
+        px="md"
+        py="lg"
+        aria-label="Primary"
+        id="navigation"
+        inert={mobile && !navOpen}
+      >
         <AppShell.Section grow component={ScrollArea}>
-          <Stack gap={2}>{NAV.map(link)}</Stack>
+          <NavSection title="Library" />
+          <Stack gap={4}>{LIBRARY.map(link)}</Stack>
+          <NavSection title="Tools" />
+          <Stack gap={4}>{TOOLS.map(link)}</Stack>
         </AppShell.Section>
         <AppShell.Section>
-          <Stack gap={2}>{NAV_SECONDARY.map(link)}</Stack>
-          <Group gap="xs" mt="xs" px="xs">
-            <ThemeToggle />
-            <Tooltip label="Keyboard shortcuts (?)">
-              <ActionIcon
-                variant="subtle"
-                color="gray"
-                aria-label="Keyboard shortcuts"
-                onClick={shortcuts.open}
-              >
-                <IconKeyboard size={18} />
-              </ActionIcon>
-            </Tooltip>
-          </Group>
+          <Divider my="sm" />
+          <NavLink
+            component="button"
+            label="Keyboard shortcuts"
+            leftSection={<IconKeyboard size={19} stroke={1.7} />}
+            onClick={showShortcuts}
+          />
+          <NavLink
+            component="button"
+            aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
+            label={dark ? 'Light mode' : 'Dark mode'}
+            leftSection={
+              dark ? <IconSun size={19} stroke={1.7} /> : <IconMoon size={19} stroke={1.7} />
+            }
+            onClick={() => setColorScheme(dark ? 'light' : 'dark')}
+          />
         </AppShell.Section>
       </AppShell.Navbar>
 
-      <AppShell.Main id="main">
+      <AppShell.Main inert={mobile && navOpen} id="main" bg="var(--archive-canvas)">
         <Suspense
           fallback={
             <Center py="xl">
@@ -166,10 +236,27 @@ export function AppLayout() {
       </AppShell.Main>
 
       <DocumentDrawer />
-      <CommandPalette onShowShortcuts={shortcuts.open} />
+      <CommandPalette onShowShortcuts={showShortcuts} />
       <ShortcutsModal opened={shortcutsOpen} onClose={shortcuts.close} />
       <DropOverlay />
     </AppShell>
+  )
+}
+
+function NavSection({ title }: { title: string }) {
+  return (
+    <Text
+      size="xs"
+      tt="uppercase"
+      fw={700}
+      c="dimmed"
+      px="sm"
+      mb={10}
+      mt={title === 'Library' ? 4 : 30}
+      style={{ letterSpacing: '0.1em' }}
+    >
+      {title}
+    </Text>
   )
 }
 
@@ -179,42 +266,24 @@ function SearchTrigger() {
     <UnstyledButton
       onClick={spotlight.open}
       aria-label="Open command palette"
-      ml="auto"
-      px="sm"
+      ml={{ base: 'auto', sm: 0 }}
+      px="xs"
       py={6}
-      w={{ base: 'auto', sm: 260 }}
+      w={{ base: 'auto', sm: 280 }}
       style={{
         border: '1px solid var(--mantine-color-default-border)',
         borderRadius: 'var(--mantine-radius-md)'
       }}
     >
       <Group gap="xs" wrap="nowrap">
-        <IconSearch size={16} color="var(--mantine-color-dimmed)" />
-        <Text size="sm" c="dimmed" visibleFrom="sm" style={{ flex: 1 }}>
-          Jump to…
+        <IconSearch size={17} color="var(--mantine-color-dimmed)" />
+        <Text size="sm" c="dimmed" visibleFrom="sm" flex={1}>
+          Quick find
         </Text>
         <Kbd size="xs" visibleFrom="sm">
           {mac ? '⌘' : 'Ctrl'} K
         </Kbd>
       </Group>
     </UnstyledButton>
-  )
-}
-
-function ThemeToggle() {
-  const { setColorScheme } = useMantineColorScheme()
-  const dark = useComputedColorScheme('light') === 'dark'
-  const label = dark ? 'Switch to light mode' : 'Switch to dark mode'
-  return (
-    <Tooltip label={label}>
-      <ActionIcon
-        variant="subtle"
-        color="gray"
-        aria-label={label}
-        onClick={() => setColorScheme(dark ? 'light' : 'dark')}
-      >
-        {dark ? <IconSun size={18} /> : <IconMoon size={18} />}
-      </ActionIcon>
-    </Tooltip>
   )
 }

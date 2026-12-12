@@ -5,31 +5,37 @@ import {
   Badge,
   Button,
   Card,
-  Code,
   Group,
   Image,
   Loader,
   Progress,
   SimpleGrid,
   Stack,
-  Text
+  Text,
+  ThemeIcon,
+  Title
 } from '@mantine/core'
 import { Dropzone } from '@mantine/dropzone'
 import { useQueryClient } from '@tanstack/react-query'
 import { IconCamera, IconCheck, IconCloudUpload, IconX } from '@tabler/icons-react'
 import { Link } from 'react-router'
 import { PageHeader } from '@/components/layout/PageHeader'
+import { useDocumentDrawer } from '@/hooks/useDocumentDrawer'
 import { useObjectUrl } from '@/hooks/useObjectUrl'
 import { formatBytes } from '@/lib/format'
 import { splitPdf } from '@/lib/pdfSplitter'
-import { isPdf, takeStashedFiles, uploadFiles, type UploadResult } from '@/lib/upload'
+import {
+  isPdf,
+  MAX_CHUNK_BYTES,
+  takeStashedFiles,
+  uploadFiles,
+  type UploadResult
+} from '@/lib/upload'
 import { errorMessage } from '@/lib/utils'
 
 interface Page {
   key: string
   file: File
-  /** Set on the first page of a split PDF. */
-  pdfPages?: number
 }
 
 let nextKey = 0
@@ -61,10 +67,9 @@ export default function UploadPage() {
         )
         setPages((p) => [
           ...p,
-          ...split.files.map((f, i) => ({
+          ...split.files.map((f) => ({
             key: String(nextKey++),
-            file: f,
-            pdfPages: i === 0 ? split.pageCount : undefined
+            file: f
           }))
         ])
       } catch (err) {
@@ -96,10 +101,15 @@ export default function UploadPage() {
         { signal: controller.signal, onProgress: setProgress, onAttempt: setAttempt }
       )
       setResult(res)
-      void client.invalidateQueries({ queryKey: ['documents'] })
     } catch (err) {
-      if (!controller.signal.aborted) setError(errorMessage(err, 'Upload failed'))
+      const reason = controller.signal.aborted
+        ? 'Upload canceled.'
+        : errorMessage(err, 'Upload failed.')
+      setError(reason + ' Your queue is intact. Upload again to skip any pages already indexed.')
     } finally {
+      // Earlier chunks may already be searchable after an interrupted upload.
+      void client.invalidateQueries({ queryKey: ['documents'] })
+      void client.invalidateQueries({ queryKey: ['reminders'] })
       setUploading(false)
     }
   }
@@ -112,23 +122,46 @@ export default function UploadPage() {
 
   const totalSize = pages.reduce((n, p) => n + p.file.size, 0)
   const busy = uploading || !!splitting
+  const oversized = pages.some((page) => page.file.size > MAX_CHUNK_BYTES)
 
   return (
-    <Stack maw={960} mx="auto" gap="md">
-      <PageHeader title="Upload" description="Images or PDFs. Every page is OCR’d and indexed." />
+    <Stack maw={960} mx="auto" gap={0}>
+      <PageHeader
+        title="Upload"
+        description="Review your pages before sending them to your archive for text recognition."
+      />
 
       {result ? (
-        <UploadSummary result={result} onReset={reset} />
+        <UploadSummary
+          result={result}
+          pages={pages}
+          onReset={reset}
+          onReview={(failed) => {
+            setPages(failed)
+            setResult(null)
+          }}
+        />
       ) : (
-        <>
+        <Stack gap="lg">
           <Dropzone
             onDrop={add}
-            accept={['image/*', 'application/pdf']}
+            accept={[
+              'image/png',
+              'image/jpeg',
+              'image/webp',
+              'image/tiff',
+              'image/heic',
+              'image/heif',
+              'application/pdf'
+            ]}
+            onReject={() => setError('Some files were skipped. Choose supported images or PDFs.')}
             disabled={busy}
             inputProps={{ 'aria-label': 'Select files' }}
-            p="xl"
+            py={pages.length ? 'lg' : 48}
+            px="md"
+            radius="lg"
           >
-            <Stack align="center" gap={4} style={{ pointerEvents: 'none' }}>
+            <Stack align="center" gap="xs" ta="center" style={{ pointerEvents: 'none' }}>
               <Dropzone.Accept>
                 <IconCheck size={40} color="var(--mantine-primary-color-filled)" />
               </Dropzone.Accept>
@@ -136,12 +169,19 @@ export default function UploadPage() {
                 <IconX size={40} color="var(--mantine-color-red-6)" />
               </Dropzone.Reject>
               <Dropzone.Idle>
-                <IconCloudUpload size={40} stroke={1.4} color="var(--mantine-color-dimmed)" />
+                <ThemeIcon variant="light" size={56} radius="xl">
+                  <IconCloudUpload size={30} stroke={1.6} />
+                </ThemeIcon>
               </Dropzone.Idle>
-              <Text fw={500}>Drop images or PDFs here</Text>
-              <Text size="sm" c="dimmed">
-                or click to browse
+              <Text fw={650} size="lg">
+                {pages.length ? 'Add more pages' : 'Drop images or PDFs here'}
               </Text>
+              <Text size="sm" c="dimmed">
+                PDFs are split into pages in your browser. Each page can be up to 199 MiB.
+              </Text>
+              <Button component="span" mt={4} variant={pages.length ? 'default' : 'filled'}>
+                Browse files
+              </Button>
             </Stack>
           </Dropzone>
           <Group justify="center" hiddenFrom="sm">
@@ -149,7 +189,7 @@ export default function UploadPage() {
           </Group>
 
           {splitting && (
-            <Group gap="sm">
+            <Group gap="sm" role="status" style={{ overflowWrap: 'anywhere' }}>
               <Loader size="xs" />
               <Text size="sm">
                 Splitting {splitting.name}… {splitting.done}/{splitting.total || '?'} pages
@@ -159,46 +199,43 @@ export default function UploadPage() {
 
           {error && (
             <Alert color="red" variant="light" role="alert">
-              <Group justify="space-between">
-                <Text size="sm">{error}</Text>
-                {pages.length > 0 && !uploading && (
-                  <Button size="xs" variant="default" onClick={upload}>
-                    Retry
-                  </Button>
-                )}
-              </Group>
+              <Text size="sm" style={{ overflowWrap: 'anywhere' }}>
+                {error}
+              </Text>
             </Alert>
           )}
 
           {pages.length > 0 && (
             <Card withBorder>
-              <Group justify="space-between" mb="sm">
-                <Text fw={500}>
-                  {pages.length} page{pages.length === 1 ? '' : 's'}{' '}
-                  <Text span c="dimmed" size="sm">
-                    {formatBytes(totalSize)}
+              <Group justify="space-between" mb="md">
+                <div>
+                  <Title order={2} size="lg">
+                    Upload queue
+                  </Title>
+                  <Text c="dimmed" size="sm" aria-live="polite">
+                    {pages.length} page{pages.length === 1 ? '' : 's'} · {formatBytes(totalSize)}
                   </Text>
-                </Text>
-                <Button
-                  size="xs"
-                  variant="subtle"
-                  color="gray"
-                  disabled={busy}
-                  onClick={() => setPages([])}
-                >
+                </div>
+                <Button size="xs" variant="subtle" color="gray" disabled={busy} onClick={reset}>
                   Clear all
                 </Button>
               </Group>
+              {oversized && (
+                <Alert mb="md" color="orange" role="alert">
+                  Remove pages larger than 199 MiB to continue.
+                </Alert>
+              )}
               <SimpleGrid
-                cols={{ base: 3, sm: 5, md: 6 }}
+                cols={{ base: 2, xs: 3, sm: 4, md: 5 }}
                 spacing="xs"
                 mah={420}
                 style={{ overflow: 'auto' }}
               >
-                {pages.map((p) => (
+                {pages.map((p, i) => (
                   <PagePreview
                     key={p.key}
                     page={p}
+                    number={i + 1}
                     disabled={busy}
                     onRemove={() => setPages((all) => all.filter((x) => x.key !== p.key))}
                   />
@@ -206,10 +243,11 @@ export default function UploadPage() {
               </SimpleGrid>
               {uploading ? (
                 <Stack gap={4} mt="md">
-                  <Progress value={progress} animated />
+                  <Progress value={progress} animated aria-label="Upload progress" />
                   <Group justify="space-between">
-                    <Text size="xs" c="dimmed">
-                      Uploading… {progress}%{attempt > 1 ? ` · attempt ${attempt}` : ''}
+                    <Text size="sm" role="status">
+                      {progress === 100 ? 'Processing pages…' : `Uploading… ${progress}%`}
+                      {attempt > 1 ? ` · attempt ${attempt}` : ''}
                     </Text>
                     <Button
                       size="compact-xs"
@@ -225,15 +263,16 @@ export default function UploadPage() {
                   fullWidth
                   mt="md"
                   onClick={upload}
-                  disabled={!!splitting}
+                  disabled={!!splitting || oversized}
+                  aria-label={`Upload ${pages.length} file(s)`}
                   leftSection={<IconCloudUpload size={16} />}
                 >
-                  Upload {pages.length} file(s)
+                  Upload {pages.length} {pages.length === 1 ? 'page' : 'pages'}
                 </Button>
               )}
             </Card>
           )}
-        </>
+        </Stack>
       )}
     </Stack>
   )
@@ -241,36 +280,43 @@ export default function UploadPage() {
 
 function PagePreview({
   page,
+  number,
   disabled,
   onRemove
 }: {
   page: Page
+  number: number
   disabled: boolean
   onRemove: () => void
 }) {
   const url = useObjectUrl(page.file)
   return (
-    <Card padding={0} withBorder pos="relative" style={{ aspectRatio: '3 / 4' }}>
-      {url && <Image src={url} alt={page.file.name} h="100%" fit="cover" />}
-      {page.pdfPages && (
-        <Badge size="xs" pos="absolute" top={4} left={4}>
-          {page.pdfPages} pages
+    <Stack gap={4} miw={0}>
+      <Card padding={0} withBorder pos="relative" h={138} radius="md" bg="var(--archive-canvas)">
+        {url && <Image src={url} alt="" h="100%" fit="contain" />}
+        <Badge size="sm" variant="default" pos="absolute" top={6} left={6}>
+          {number}
         </Badge>
-      )}
-      <ActionIcon
-        size="sm"
-        variant="white"
-        color="gray"
-        pos="absolute"
-        top={4}
-        right={4}
-        aria-label={`Remove ${page.file.name}`}
-        disabled={disabled}
-        onClick={onRemove}
-      >
-        <IconX size={14} />
-      </ActionIcon>
-    </Card>
+        <ActionIcon
+          size="md"
+          variant="default"
+          pos="absolute"
+          top={6}
+          right={6}
+          aria-label={`Remove ${page.file.name}`}
+          disabled={disabled}
+          onClick={onRemove}
+        >
+          <IconX size={16} />
+        </ActionIcon>
+      </Card>
+      <Text size="sm" fw={500} truncate title={page.file.name}>
+        {page.file.name}
+      </Text>
+      <Text size="xs" c={page.file.size > MAX_CHUNK_BYTES ? 'red' : 'dimmed'}>
+        {formatBytes(page.file.size)}
+      </Text>
+    </Stack>
   )
 }
 
@@ -309,38 +355,87 @@ function CameraButton({
   )
 }
 
-function UploadSummary({ result, onReset }: { result: UploadResult; onReset: () => void }) {
-  const ok = result.failed === 0
+function UploadSummary({
+  result,
+  pages,
+  onReset,
+  onReview
+}: {
+  result: UploadResult
+  pages: Page[]
+  onReset: () => void
+  onReview: (pages: Page[]) => void
+}) {
+  const drawer = useDocumentDrawer()
+  // The server returns sequence IDs starting at 1 across the entire scan.
+  const failures = new Set(
+    result.pages.filter((p) => p.status === 'failed').map((p) => p.sequenceID)
+  )
+  const failedPages = pages.filter((_, i) => failures.has(i + 1))
   return (
-    <Alert
-      color={ok ? 'teal' : 'orange'}
-      variant="light"
-      title={ok ? 'Upload complete' : 'Upload completed with errors'}
-    >
-      <Stack gap="xs">
-        <Text size="sm">
-          {result.processed} indexed
-          {result.duplicates ? `, ${result.duplicates} duplicate(s) skipped` : ''}
-          {result.failed ? `, ${result.failed} failed` : ''}. Scan <Code>{result.scanID}</Code>
-        </Text>
-        {!ok &&
-          result.pages
-            .filter((p) => p.status !== 'indexed' && p.status !== 'duplicate')
-            .map((p) => (
-              <Text key={p.sequenceID} size="xs">
-                Page {p.sequenceID}: {p.status}
-                {p.error ? ` — ${p.error}` : ''}
-              </Text>
-            ))}
+    <Card withBorder>
+      <Stack gap="lg">
+        <Alert
+          color={result.failed ? 'orange' : 'forest'}
+          variant="light"
+          role="status"
+          title={
+            result.failed
+              ? result.processed
+                ? 'Some pages need attention'
+                : 'Pages could not be indexed'
+              : 'Upload complete'
+          }
+        >
+          <Text size="sm">
+            {result.processed} indexed · {result.duplicates}{' '}
+            {result.duplicates === 1 ? 'duplicate' : 'duplicates'} skipped · {result.failed} failed
+          </Text>
+        </Alert>
+        <Stack gap="sm" mah={420} style={{ overflow: 'auto' }}>
+          {result.pages.map((p) => {
+            const indexed = p.status === 'indexed'
+            const docId = indexed ? `${result.scanID}_${p.sequenceID}` : p.duplicateOf
+            return (
+              <Group key={p.sequenceID} wrap="nowrap">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <Text size="sm" fw={600} truncate>
+                    {pages[p.sequenceID - 1]?.file.name ?? `Page ${p.sequenceID}`}
+                  </Text>
+                  <Text size="xs" c={p.status === 'failed' ? 'red' : 'dimmed'}>
+                    {indexed
+                      ? 'Indexed'
+                      : p.status === 'duplicate'
+                        ? 'Already in your archive'
+                        : p.error || 'Failed'}
+                  </Text>
+                </div>
+                {docId && (
+                  <Button
+                    size="xs"
+                    variant="light"
+                    aria-label={`Open page ${p.sequenceID}`}
+                    onClick={() => drawer.open(docId)}
+                  >
+                    Open
+                  </Button>
+                )}
+              </Group>
+            )
+          })}
+        </Stack>
         <Group gap="xs">
-          <Button size="xs" component={Link} to="/documents">
-            View documents
-          </Button>
-          <Button size="xs" variant="default" onClick={onReset}>
+          {failedPages.length > 0 && (
+            <Button onClick={() => onReview(failedPages)}>Review failed pages</Button>
+          )}
+          <Button variant={failedPages.length ? 'default' : 'filled'} onClick={onReset}>
             Upload more
+          </Button>
+          <Button component={Link} variant="default" to="/documents">
+            View documents
           </Button>
         </Group>
       </Stack>
-    </Alert>
+    </Card>
   )
 }

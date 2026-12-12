@@ -7,7 +7,7 @@ import {
   useQueryClient,
   type InfiniteData
 } from '@tanstack/react-query'
-import { api, type SearchFilters } from '@/api/client'
+import { api, type SearchFilters, type OsFacetResponse, type OsBucket } from '@/api/client'
 import { hasArchiveSearch } from '@/lib/archiveSearch'
 import { detailsToDocument } from '@/lib/document'
 import type { Document, SearchResult } from '@/types/documents'
@@ -19,18 +19,26 @@ type Page = SearchResult<Document>
 
 function flatten(data: InfiniteData<Page> | undefined) {
   const pages = data?.pages ?? []
+  const documents = pages.flatMap((p) => p.hits?.hits ?? [])
+  const total = pages[0]?.hits?.total
+  const approximate = total?.relation === 'gte' && !!pages.at(-1)?.hits?.hits.length
   return {
-    documents: pages.flatMap((p) => p.hits?.hits ?? []),
-    total: pages[0]?.hits?.total?.value ?? 0
+    documents,
+    total: approximate
+      ? Math.max(total.value, documents.length)
+      : total?.relation === 'gte'
+        ? documents.length
+        : (total?.value ?? 0),
+    approximate
   }
 }
 
 function nextCursor(last: Page, all: Page[]) {
   const loaded = all.reduce((n, p) => n + (p.hits?.hits.length ?? 0), 0)
-  const total = all[0]?.hits?.total?.value ?? 0
-  return last._scroll_id && (last.hits?.hits.length ?? 0) > 0 && loaded < total
-    ? last._scroll_id
-    : undefined
+  const total = all[0]?.hits?.total
+  // OpenSearch can cap the reported total. Only an exact count or empty page ends a scroll.
+  if (!last.hits?.hits.length || (total?.relation === 'eq' && loaded >= total.value)) return
+  return last._scroll_id || undefined
 }
 
 export interface DateRange {
@@ -42,10 +50,10 @@ export function useDocumentList(pageSize: number, range: DateRange = {}) {
   const query = useInfiniteQuery({
     queryKey: ['documents', pageSize, range.from ?? '', range.to ?? ''],
     initialPageParam: '',
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       pageParam
-        ? api.listDocuments({ scrollId: pageParam, size: pageSize })
-        : api.listDocuments({ size: pageSize, dateFrom: range.from, dateTo: range.to }),
+        ? api.listDocuments({ scrollId: pageParam, size: pageSize }, signal)
+        : api.listDocuments({ size: pageSize, dateFrom: range.from, dateTo: range.to }, signal),
     getNextPageParam: nextCursor,
     gcTime: 0
   })
@@ -57,10 +65,10 @@ export function useSearch(term: string, filters: SearchFilters, size = 24) {
     queryKey: ['search', term, filters, size],
     enabled: hasArchiveSearch(term, filters),
     initialPageParam: '',
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       pageParam
-        ? api.search({ scrollId: pageParam })
-        : api.search({ searchTerm: term, filters, size }),
+        ? api.search({ scrollId: pageParam }, signal)
+        : api.search({ searchTerm: term, filters, size }, signal),
     getNextPageParam: nextCursor,
     gcTime: 0
   })
@@ -79,21 +87,6 @@ export interface Bucket {
   count: number
 }
 
-interface OsBucket {
-  key: string | number
-  key_as_string?: string
-  doc_count: number
-}
-interface OsFacetResponse {
-  hits?: { total?: { value: number } }
-  aggregations?: {
-    companies?: { buckets: OsBucket[] }
-    docTypes?: { buckets: OsBucket[] }
-    tags?: { buckets: OsBucket[] }
-    barcode_count?: { doc_count: number }
-  }
-}
-
 export function parseFacets(response: OsFacetResponse): Facets {
   const aggs = response.aggregations
   const buckets = (b?: { buckets: OsBucket[] }) =>
@@ -107,13 +100,17 @@ export function parseFacets(response: OsFacetResponse): Facets {
   }
 }
 
-export function useFacets(term: string, filters: SearchFilters) {
+export function useFacets(
+  term: string,
+  filters: SearchFilters,
+  enabled = hasArchiveSearch(term, filters)
+) {
   return useQuery({
     queryKey: ['facets', term, filters],
-    enabled: hasArchiveSearch(term, filters),
+    enabled,
     placeholderData: keepPreviousData,
-    queryFn: async () =>
-      parseFacets((await api.searchFacets({ searchTerm: term, filters })) as OsFacetResponse)
+    queryFn: async ({ signal }) =>
+      parseFacets(await api.searchFacets({ searchTerm: term, filters }, signal))
   })
 }
 
@@ -122,6 +119,13 @@ export function useDocumentDetails(id: string | null) {
     queryKey: ['document', id],
     enabled: !!id,
     queryFn: () => api.getDocumentDetails(id!)
+  })
+}
+
+export function useSimilarDocuments(id: string) {
+  return useQuery({
+    queryKey: ['similar', id],
+    queryFn: ({ signal }) => api.getSimilarDocuments(id, signal)
   })
 }
 
@@ -189,4 +193,11 @@ export function useReindex() {
     onError: () => client.invalidateQueries({ queryKey: ['reindex'] })
   })
   return { status, start }
+}
+
+export function useAsk() {
+  return useMutation({
+    mutationFn: (question: string) => api.chat({ question }),
+    gcTime: 0
+  })
 }

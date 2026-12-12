@@ -24,6 +24,8 @@ export interface UploadOptions {
 
 const MAX_ATTEMPTS = 3
 const CHUNK_SIZE = 25
+// The server accepts 200 MiB per request, including multipart boundaries and headers.
+export const MAX_CHUNK_BYTES = 199 * 1024 * 1024
 
 class UploadError extends Error {
   constructor(
@@ -38,7 +40,7 @@ function sendChunk(
   files: File[],
   scanID: string,
   sequenceOffset: number,
-  onBytes: (loaded: number) => void,
+  onProgress: (fraction: number) => void,
   signal?: AbortSignal
 ) {
   return new Promise<UploadResult>((resolve, reject) => {
@@ -52,12 +54,29 @@ function sendChunk(
     signal?.addEventListener('abort', onAbort, { once: true })
     const settle = () => signal?.removeEventListener('abort', onAbort)
 
-    xhr.upload.addEventListener('progress', (e) => e.lengthComputable && onBytes(e.loaded))
+    xhr.upload.addEventListener('progress', (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total)
+    })
     xhr.addEventListener('load', () => {
       settle()
-      if (xhr.status >= 200 && xhr.status < 300) {
+      if ((xhr.status >= 200 && xhr.status < 300) || xhr.status === 409) {
         try {
-          resolve(JSON.parse(xhr.responseText) as UploadResult)
+          const data = JSON.parse(xhr.responseText) as UploadResult
+          // An entirely duplicate chunk is complete. Continue with subsequent pages.
+          if (
+            xhr.status === 409 &&
+            !(
+              data.duplicates === files.length &&
+              data.processed === 0 &&
+              data.failed === 0 &&
+              data.pages.length === files.length &&
+              data.pages.every((page) => page.status === 'duplicate')
+            )
+          ) {
+            reject(new UploadError('Upload conflict', xhr.status))
+            return
+          }
+          resolve(data)
         } catch {
           reject(new UploadError('Invalid response from server', xhr.status))
         }
@@ -102,27 +121,41 @@ export async function uploadFiles(files: File[], opts: UploadOptions = {}): Prom
   const totalBytes = files.reduce((n, f) => n + f.size, 0) || 1
   const combined: UploadResult = { scanID, processed: 0, duplicates: 0, failed: 0, pages: [] }
   let uploaded = 0
-  let attempts = 0
+  if (files.some((file) => file.size > MAX_CHUNK_BYTES)) {
+    throw new UploadError('Each page must be 199 MiB or smaller.', 413)
+  }
 
-  for (let start = 0; start < files.length; start += CHUNK_SIZE) {
-    const chunk = files.slice(start, start + CHUNK_SIZE)
+  for (let start = 0; start < files.length;) {
+    let bytes = 0
+    let end = start
+    while (
+      end < files.length &&
+      end - start < CHUNK_SIZE &&
+      bytes + files[end].size <= MAX_CHUNK_BYTES
+    ) {
+      bytes += files[end].size
+      end++
+    }
+    const chunk = files.slice(start, end)
     for (let attempt = 1; ; attempt++) {
       signal?.throwIfAborted()
-      onAttempt?.(++attempts)
+      onAttempt?.(attempt)
       try {
         const data = await sendChunk(
           chunk,
           scanID,
           start,
-          (loaded) => onProgress?.(Math.round(((uploaded + loaded) / totalBytes) * 100)),
+          (fraction) =>
+            onProgress?.(Math.floor(((uploaded + bytes * fraction) / totalBytes) * 100)),
           signal
         )
         combined.processed += data.processed
         combined.duplicates += data.duplicates
         combined.failed += data.failed
         combined.pages.push(...data.pages)
-        uploaded += chunk.reduce((n, f) => n + f.size, 0)
-        onProgress?.(Math.round((uploaded / totalBytes) * 100))
+        uploaded += bytes
+        start = end
+        onProgress?.(Math.floor((uploaded / totalBytes) * 100))
         break
       } catch (err) {
         const retryable = err instanceof UploadError && (err.status === 0 || err.status >= 500)

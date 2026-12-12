@@ -2,6 +2,7 @@ import { getApiUrl } from '@/lib/config'
 import { STORAGE_KEYS } from '@/lib/constants'
 import { logger } from '@/lib/logger'
 import type { Document, DocumentDetails, Reminder, SearchResult } from '@/types/documents'
+import { documentDetails, type DocumentSource } from './documentDetails'
 
 export interface SearchFilters {
   companies?: string[]
@@ -13,18 +14,19 @@ export interface SearchFilters {
   tags?: string[]
 }
 
-export interface FacetBucket {
-  key: string
+export interface OsBucket {
+  key: string | number
+  key_as_string?: string
   doc_count: number
 }
-
-export interface FacetData {
-  companies: FacetBucket[]
-  dateHistogram: FacetBucket[]
-  barcodeCount: number
-  totalHits: number
-  docTypes?: FacetBucket[]
-  tags?: FacetBucket[]
+export interface OsFacetResponse {
+  hits?: { total?: { value: number } }
+  aggregations?: {
+    companies?: { buckets: OsBucket[] }
+    docTypes?: { buckets: OsBucket[] }
+    tags?: { buckets: OsBucket[] }
+    barcode_count?: { doc_count: number }
+  }
 }
 
 export interface ChatRequest {
@@ -77,6 +79,14 @@ export interface ReindexPageError {
 export interface RemindersResult {
   reminders: Reminder[]
   days: number
+}
+
+export interface SimilarDocument {
+  id: string
+  title: string
+  date?: string
+  company?: string
+  docType?: string
 }
 
 export interface ReindexStatus {
@@ -173,70 +183,70 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   throw new ApiError(lastError?.message || 'Network error', 0, 'NETWORK_ERROR')
 }
 
+// Search, facet counts and grounded questions accept the same top-level fields.
+function filterFields(f: SearchFilters = {}) {
+  return {
+    companies: f.companies?.length ? f.companies : undefined,
+    dateFrom: f.dateFrom || undefined,
+    dateTo: f.dateTo || undefined,
+    hasBarcode: f.hasBarcode,
+    title: f.titleFilter || undefined,
+    docTypes: f.docTypes?.length ? f.docTypes : undefined,
+    tags: f.tags?.length ? f.tags : undefined
+  }
+}
+
 export const api = {
   listDocuments(
-    params: { size?: number; scrollId?: string; dateFrom?: string; dateTo?: string } = {}
+    params: { size?: number; scrollId?: string; dateFrom?: string; dateTo?: string } = {},
+    signal?: AbortSignal
   ): Promise<SearchResult<Document>> {
     const qs = new URLSearchParams()
     if (params.size) qs.set('size', String(params.size))
     if (params.scrollId) qs.set('scroll_id', params.scrollId)
     if (params.dateFrom) qs.set('date_from', params.dateFrom)
     if (params.dateTo) qs.set('date_to', params.dateTo)
-    return request(`/documents?${qs.toString()}`)
+    return request(`/documents?${qs.toString()}`, { signal, retries: params.scrollId ? 0 : 2 })
   },
 
-  search(params: {
-    searchTerm?: string
-    scrollId?: string
-    size?: number
-    filters?: SearchFilters
-  }): Promise<SearchResult<Document>> {
-    // Flatten filters to top-level fields to match backend SearchRequest struct
-    const body: Record<string, unknown> = {
-      searchTerm: params.searchTerm,
-      scrollId: params.scrollId,
-      size: params.size
-    }
-    if (params.filters) {
-      if (params.filters.companies?.length) body.companies = params.filters.companies
-      if (params.filters.dateFrom) body.dateFrom = params.filters.dateFrom
-      if (params.filters.dateTo) body.dateTo = params.filters.dateTo
-      if (params.filters.hasBarcode !== undefined) body.hasBarcode = params.filters.hasBarcode
-      if (params.filters.titleFilter) body.title = params.filters.titleFilter
-      if (params.filters.docTypes?.length) body.docTypes = params.filters.docTypes
-      if (params.filters.tags?.length) body.tags = params.filters.tags
-    }
+  search(
+    params: {
+      searchTerm?: string
+      scrollId?: string
+      size?: number
+      filters?: SearchFilters
+    },
+    signal?: AbortSignal
+  ): Promise<SearchResult<Document>> {
+    const { filters, ...rest } = params
     return request('/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify({ ...rest, ...filterFields(filters) }),
+      signal
     })
   },
 
-  searchFacets(params: { searchTerm?: string; filters?: SearchFilters }): Promise<FacetData> {
-    // Flatten filters to top-level fields to match backend SearchFacetsRequest struct
-    const body: Record<string, unknown> = {
-      searchTerm: params.searchTerm
-    }
-    if (params.filters) {
-      if (params.filters.companies?.length) body.companies = params.filters.companies
-      if (params.filters.dateFrom) body.dateFrom = params.filters.dateFrom
-      if (params.filters.dateTo) body.dateTo = params.filters.dateTo
-      if (params.filters.hasBarcode !== undefined) body.hasBarcode = params.filters.hasBarcode
-      if (params.filters.titleFilter) body.title = params.filters.titleFilter
-      if (params.filters.docTypes?.length) body.docTypes = params.filters.docTypes
-      if (params.filters.tags?.length) body.tags = params.filters.tags
-    }
+  searchFacets(
+    params: { searchTerm?: string; filters?: SearchFilters },
+    signal?: AbortSignal
+  ): Promise<OsFacetResponse> {
     return request('/search/facets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify({ searchTerm: params.searchTerm, ...filterFields(params.filters) }),
+      signal
     })
   },
 
   // Caching/deduplication is React Query's job (see hooks/queries.ts).
-  getDocumentDetails(id: string): Promise<DocumentDetails> {
-    return request(`/documents/${encodeURIComponent(id)}`)
+  async getDocumentDetails(id: string): Promise<DocumentDetails> {
+    const source = await request<DocumentSource>(`/documents/${encodeURIComponent(id)}`)
+    return documentDetails(id, source)
+  },
+
+  getSimilarDocuments(id: string, signal?: AbortSignal): Promise<{ documents: SimilarDocument[] }> {
+    return request(`/documents/${encodeURIComponent(id)}/similar`, { signal })
   },
 
   getThumbnail(id: string, signal?: AbortSignal): Promise<Blob> {
@@ -268,17 +278,7 @@ export const api = {
   },
 
   chat(params: ChatRequest): Promise<ChatResponse> {
-    const body: Record<string, unknown> = { question: params.question }
-    if (params.filters) {
-      const f = params.filters
-      if (f.companies?.length) body.companies = f.companies
-      if (f.dateFrom) body.dateFrom = f.dateFrom
-      if (f.dateTo) body.dateTo = f.dateTo
-      if (f.hasBarcode !== undefined) body.hasBarcode = f.hasBarcode
-      if (f.titleFilter) body.title = f.titleFilter
-      if (f.docTypes?.length) body.docTypes = f.docTypes
-      if (f.tags?.length) body.tags = f.tags
-    }
+    const body = { question: params.question, ...filterFields(params.filters) }
     return request('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -301,8 +301,9 @@ export const api = {
     })
   },
 
-  listShares(): Promise<Share[]> {
-    return request('/shares')
+  async listShares(): Promise<Share[]> {
+    const result = await request<{ shares: Share[] } | Share[]>('/shares')
+    return Array.isArray(result) ? result : result.shares
   },
 
   revokeShare(token: string): Promise<void> {

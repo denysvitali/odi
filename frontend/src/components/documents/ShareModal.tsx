@@ -2,7 +2,7 @@ import { useState } from 'react'
 import {
   Alert,
   Button,
-  CopyButton,
+  SimpleGrid,
   Group,
   Modal,
   NumberInput,
@@ -11,10 +11,11 @@ import {
   Text,
   TextInput
 } from '@mantine/core'
+import { useClipboard } from '@mantine/hooks'
+import { IconLink } from '@tabler/icons-react'
 import { api } from '@/api/client'
 import { useCreateShare } from '@/hooks/queries'
 import { parseDocumentId } from '@/lib/document'
-import { errorMessage } from '@/lib/utils'
 
 export function ShareModal({
   docId,
@@ -34,11 +35,22 @@ export function ShareModal({
 }
 
 function ShareForm({ docId, onClose }: { docId: string; onClose: () => void }) {
+  const clipboard = useClipboard()
   const target = parseDocumentId(docId)
   const create = useCreateShare()
   const [hours, setHours] = useState<number | string>(24)
   const [maxViews, setMaxViews] = useState<number | string>(0)
   const [passphrase, setPassphrase] = useState('')
+
+  const tooLong = new TextEncoder().encode(passphrase).length > 72
+  const valid =
+    typeof hours === 'number' &&
+    hours > 0 &&
+    Number.isSafeInteger(hours) &&
+    typeof maxViews === 'number' &&
+    maxViews >= 0 &&
+    Number.isSafeInteger(maxViews) &&
+    !tooLong
 
   if (!target) return <Text c="dimmed">This document can’t be shared.</Text>
 
@@ -46,10 +58,19 @@ function ShareForm({ docId, onClose }: { docId: string; onClose: () => void }) {
     const url = api.shareUrl(create.data.token)
     return (
       <Stack>
+        <Alert icon={<IconLink size={18} />} title="Link created" role="status">
+          Valid for {hours} {hours === 1 ? 'hour' : 'hours'} ·{' '}
+          {maxViews === 0 ? 'Unlimited views' : `${maxViews} ${maxViews === 1 ? 'view' : 'views'}`}
+        </Alert>
         <TextInput
           label="Share link"
           value={url}
           readOnly
+          error={
+            clipboard.error
+              ? 'Clipboard unavailable. Select and copy the link manually.'
+              : undefined
+          }
           onFocus={(e) => e.currentTarget.select()}
         />
         {passphrase && (
@@ -58,13 +79,9 @@ function ShareForm({ docId, onClose }: { docId: string; onClose: () => void }) {
           </Text>
         )}
         <Group justify="flex-end">
-          <CopyButton value={url}>
-            {({ copied, copy }) => (
-              <Button variant="default" onClick={copy}>
-                {copied ? 'Copied' : 'Copy link'}
-              </Button>
-            )}
-          </CopyButton>
+          <Button variant="default" onClick={() => clipboard.copy(url)}>
+            {clipboard.copied ? 'Copied' : 'Copy link'}
+          </Button>
           <Button onClick={onClose}>Done</Button>
         </Group>
       </Stack>
@@ -75,45 +92,59 @@ function ShareForm({ docId, onClose }: { docId: string; onClose: () => void }) {
     <form
       onSubmit={(e) => {
         e.preventDefault()
+        if (!valid || create.isPending) return
         create.mutate({
           scanID: target.scanID,
           sequenceID: target.sequenceID,
-          expiresInHours: Number(hours) > 0 ? Number(hours) : 24,
-          maxViews: Number(maxViews) > 0 ? Number(maxViews) : 0,
+          expiresInHours: hours,
+          maxViews,
           passphrase: passphrase || undefined
         })
       }}
     >
       <Stack>
         <Text size="sm" c="dimmed">
-          Anyone with the link can view this page until it expires or is revoked.
+          Anyone with the link can view this page. Add a passphrase to restrict access.
         </Text>
-        <Group grow>
-          <NumberInput label="Expires after (hours)" min={1} value={hours} onChange={setHours} />
+        <SimpleGrid cols={{ base: 1, xs: 2 }}>
+          <NumberInput
+            label="Expires after"
+            description="Hours"
+            min={1}
+            disabled={create.isPending}
+            allowDecimal={false}
+            value={hours}
+            onChange={setHours}
+          />
           <NumberInput
             label="Max views"
             description="0 = unlimited"
+            disabled={create.isPending}
+            allowDecimal={false}
             min={0}
             value={maxViews}
             onChange={setMaxViews}
           />
-        </Group>
+        </SimpleGrid>
         <PasswordInput
           label="Passphrase"
+          autoComplete="new-password"
+          disabled={create.isPending}
+          error={tooLong ? 'Use a shorter passphrase (up to 72 bytes).' : undefined}
           placeholder="Optional"
           value={passphrase}
           onChange={(e) => setPassphrase(e.currentTarget.value)}
         />
         {create.isError && (
           <Alert color="red" variant="light" role="alert">
-            {errorMessage(create.error, 'Unable to create share link')}
+            Unable to create a share link. Check that sharing is enabled and try again.
           </Alert>
         )}
         <Group justify="flex-end">
-          <Button variant="default" onClick={onClose}>
+          <Button variant="default" onClick={onClose} disabled={create.isPending}>
             Cancel
           </Button>
-          <Button type="submit" loading={create.isPending}>
+          <Button type="submit" loading={create.isPending} disabled={!valid}>
             Create link
           </Button>
         </Group>

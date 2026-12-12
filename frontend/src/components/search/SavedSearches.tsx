@@ -3,13 +3,14 @@ import {
   ActionIcon,
   Card,
   Group,
+  NavLink,
   Stack,
   Text,
   TextInput,
-  Title,
-  UnstyledButton
+  ThemeIcon,
+  Title
 } from '@mantine/core'
-import { IconCheck, IconPencil, IconSearch, IconX } from '@tabler/icons-react'
+import { IconBookmark, IconCheck, IconPencil, IconSearch, IconX } from '@tabler/icons-react'
 import { removeSearch, renameSearch, savedSearches, type SavedSearch } from '@/stores/savedSearches'
 
 export function SavedSearches({ onSelect }: { onSelect: (s: SavedSearch) => void }) {
@@ -17,29 +18,39 @@ export function SavedSearches({ onSelect }: { onSelect: (s: SavedSearch) => void
   const [editing, setEditing] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [error, setError] = useState('')
-  // After renaming, return focus to the row's rename button (keyboard users stay in place).
+  const [removeError, setRemoveError] = useState('')
   const [refocus, setRefocus] = useState<string | null>(null)
-  const list = useRef<HTMLDivElement>(null)
+  const renameButton = useRef<HTMLButtonElement>(null)
   useEffect(() => {
-    if (!refocus) return
-    list.current?.querySelector<HTMLElement>(`[data-rename-id="${CSS.escape(refocus)}"]`)?.focus()
+    if (refocus) renameButton.current?.focus()
   }, [refocus])
   const stopEditing = (id: string) => {
     setEditing(null)
+    setError('')
     setRefocus(id)
   }
 
   return (
-    <Card withBorder padding="md">
-      <Title order={5} mb="xs">
-        Saved searches
-      </Title>
+    <Card withBorder padding="lg">
+      <Group gap="xs" mb="sm">
+        <ThemeIcon variant="light" size={32}>
+          <IconBookmark size={19} stroke={1.8} />
+        </ThemeIcon>
+        <Title order={2} size="1.125rem">
+          Saved searches
+        </Title>
+      </Group>
       {searches.length === 0 && (
         <Text size="sm" c="dimmed">
-          Run a search, then save it to find it here.
+          Use the bookmark button on your results to save a search in this browser.
         </Text>
       )}
-      <Stack gap={2} ref={list}>
+      {removeError && (
+        <Text role="alert" c="red" size="sm">
+          {removeError}
+        </Text>
+      )}
+      <Stack gap={2}>
         {searches.map((s) =>
           editing === s.id ? (
             <form
@@ -52,7 +63,6 @@ export function SavedSearches({ onSelect }: { onSelect: (s: SavedSearch) => void
               }}
             >
               <TextInput
-                size="xs"
                 label="Search name"
                 maxLength={80}
                 autoFocus
@@ -60,29 +70,45 @@ export function SavedSearches({ onSelect }: { onSelect: (s: SavedSearch) => void
                 error={error || undefined}
                 onChange={(e) => setName(e.currentTarget.value)}
                 onKeyDown={(e) => e.key === 'Escape' && stopEditing(s.id)}
+                rightSectionWidth={68}
                 rightSection={
-                  <ActionIcon type="submit" size="sm" variant="subtle" aria-label="Save name">
-                    <IconCheck size={14} />
-                  </ActionIcon>
+                  <Group gap={2}>
+                    <ActionIcon type="submit" variant="subtle" aria-label="Save name">
+                      <IconCheck size={16} />
+                    </ActionIcon>
+                    <ActionIcon
+                      type="button"
+                      color="gray"
+                      variant="subtle"
+                      aria-label="Cancel rename"
+                      onClick={() => stopEditing(s.id)}
+                    >
+                      <IconX size={16} />
+                    </ActionIcon>
+                  </Group>
                 }
               />
             </form>
           ) : (
-            <Group key={s.id} gap={4} wrap="nowrap">
-              <UnstyledButton onClick={() => onSelect(s)} style={{ flex: 1, minWidth: 0 }} py={4}>
-                <Group gap="xs" wrap="nowrap">
-                  <IconSearch size={14} color="var(--mantine-color-dimmed)" />
-                  <Text size="sm" truncate>
-                    {s.name}
-                  </Text>
-                </Group>
-              </UnstyledButton>
+            <Group key={s.id} gap={2} wrap="nowrap" mx={-6}>
+              <NavLink
+                component="button"
+                p={8}
+                flex={1}
+                miw={0}
+                title={s.name}
+                noWrap
+                label={s.name}
+                styles={{ label: { fontSize: 'var(--mantine-font-size-sm)' } }}
+                leftSection={<IconSearch size={16} color="var(--mantine-color-dimmed)" />}
+                onClick={() => onSelect(s)}
+              />
               <ActionIcon
-                size="sm"
+                size="lg"
                 variant="subtle"
                 color="gray"
                 aria-label={`Rename saved search ${s.name}`}
-                data-rename-id={s.id}
+                ref={s.id === refocus ? renameButton : undefined}
                 onClick={() => {
                   setRefocus(null)
                   setEditing(s.id)
@@ -90,16 +116,19 @@ export function SavedSearches({ onSelect }: { onSelect: (s: SavedSearch) => void
                   setError('')
                 }}
               >
-                <IconPencil size={14} />
+                <IconPencil size={16} />
               </ActionIcon>
               <ActionIcon
-                size="sm"
+                size="lg"
                 variant="subtle"
                 color="gray"
                 aria-label={`Remove saved search ${s.name}`}
-                onClick={() => removeSearch(s.id)}
+                onClick={() => {
+                  const result = removeSearch(s.id)
+                  setRemoveError(result.ok ? '' : result.error)
+                }}
               >
-                <IconX size={14} />
+                <IconX size={16} />
               </ActionIcon>
             </Group>
           )
