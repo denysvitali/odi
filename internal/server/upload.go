@@ -109,12 +109,11 @@ func (s *Server) handleUpload(c *gin.Context) {
 
 	// Pre-scan every file so we can reject the whole request with 415 before
 	// performing any storage work if even one file is of a disallowed type.
-	type validatedFile struct {
-		fh   *multipart.FileHeader
-		mime string
-	}
-	validated := make([]validatedFile, len(files))
+	ctx := c.Request.Context()
 	for i, fh := range files {
+		if ctx.Err() != nil {
+			return
+		}
 		f, err := fh.Open()
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "unable to open uploaded file"})
@@ -142,132 +141,14 @@ func (s *Server) handleUpload(c *gin.Context) {
 			})
 			return
 		}
-		validated[i] = validatedFile{fh: fh, mime: mime}
 	}
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	sem := make(chan struct{}, uploadMaxWorkers)
-
-	for i, vf := range validated {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, fileHeader *multipart.FileHeader, detectedMime string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			result := uploadPageResult{
-				SequenceID: sequenceIDs[idx],
-			}
-
-			f, err := fileHeader.Open()
-			if err != nil {
-				result.Status = "failed"
-				result.Error = userErrUploadFailed
-				log.Errorf("upload scan=%s page=%d: unable to open uploaded file: %v", scanID, result.SequenceID, err)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-			defer func() { _ = f.Close() }()
-
-			var buf bytes.Buffer
-			if _, err := io.Copy(&buf, f); err != nil {
-				result.Status = "failed"
-				result.Error = userErrUploadFailed
-				log.Errorf("upload scan=%s page=%d: unable to read uploaded file: %v", scanID, result.SequenceID, err)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			digest := contentdigest.Sum(buf.Bytes())
-			reader := bytes.NewReader(buf.Bytes())
-			page := models.ScannedPage{
-				Reader:        reader,
-				ScanID:        scanID,
-				SequenceID:    result.SequenceID,
-				ContentDigest: digest,
-			}
-
-			reservation, err := s.indexer.ReserveContentDigest(c.Request.Context(), digest, page.ID())
-			if err != nil {
-				result.Status = "failed"
-				result.Error = userErrUploadFailed
-				log.Errorf("upload scan=%s page=%d: dedupe reservation failed: %v", scanID, result.SequenceID, err)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-			if !reservation.Reserved {
-				result.Status = "duplicate"
-				result.DuplicateOf = reservation.ExistingDocumentID
-				result.Error = userErrDuplicateDoc
-				log.Infof("upload scan=%s page=%d: duplicate of %s", scanID, result.SequenceID, reservation.ExistingDocumentID)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			if err := s.storage.Store(c.Request.Context(), page); err != nil {
-				if releaseErr := s.releaseUploadDigest(c.Request.Context(), digest, page.ID()); releaseErr != nil {
-					log.Warnf("upload scan=%s page=%d: unable to release content digest after storage failure: %v", scanID, result.SequenceID, releaseErr)
-				}
-				result.Status = "failed"
-				result.Error = userErrUploadFailed
-				log.Errorf("upload scan=%s page=%d: storage failure: %v", scanID, result.SequenceID, err)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			if _, err := reader.Seek(0, io.SeekStart); err != nil {
-				result.Status = "failed"
-				result.Error = userErrUploadFailed
-				log.Errorf("upload scan=%s page=%d: unable to seek after storage: %v", scanID, result.SequenceID, err)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-			page.Reader = reader
-
-			if err := s.indexer.Index(c.Request.Context(), page); err != nil {
-				if releaseErr := s.releaseUploadDigest(c.Request.Context(), digest, page.ID()); releaseErr != nil {
-					log.Warnf("upload scan=%s page=%d: unable to release content digest after index failure: %v", scanID, result.SequenceID, releaseErr)
-				}
-				result.Status = "failed"
-				result.Error = userErrProcessingFailed
-				log.Errorf("upload scan=%s page=%d: indexer failure: %v", scanID, result.SequenceID, err)
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			if generated, _, err := s.ensureThumbnailFromReader(c.Request.Context(), page.ScanID, page.SequenceID, bytes.NewReader(buf.Bytes())); err != nil {
-				if !errors.Is(err, errThumbnailStorageUnsupported) {
-					log.Warnf("upload scan=%s page=%d: unable to generate thumbnail: %v", scanID, result.SequenceID, err)
-				}
-			} else if generated {
-				log.Debugf("upload scan=%s page=%d: generated thumbnail", scanID, result.SequenceID)
-			}
-
-			result.Status = "indexed"
-			mu.Lock()
-			results[idx] = result
-			mu.Unlock()
-			_ = detectedMime
-		}(i, vf.fh, vf.mime)
+	runUploadWorkers(ctx, len(files), func(i int) {
+		results[i] = s.processUploadPage(ctx, files[i], scanID, sequenceIDs[i])
+	})
+	if ctx.Err() != nil {
+		return
 	}
-
-	wg.Wait()
 
 	processed := 0
 	duplicates := 0
@@ -299,6 +180,109 @@ func (s *Server) handleUpload(c *gin.Context) {
 		Failed:     failed,
 		Pages:      results,
 	})
+}
+
+// runUploadWorkers waits for active pages even on cancellation. The handler
+// can then safely release multipart files and read the per-page results.
+func runUploadWorkers(ctx context.Context, count int, process func(int)) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	sem := make(chan struct{}, uploadMaxWorkers)
+	for i := range count {
+		select {
+		case <-ctx.Done():
+			return
+		case sem <- struct{}{}:
+		}
+
+		wg.Go(func() {
+			defer func() { <-sem }()
+			// Cancellation can race with admission or worker startup.
+			if ctx.Err() == nil {
+				process(i)
+			}
+		})
+	}
+}
+
+func (s *Server) processUploadPage(ctx context.Context, fh *multipart.FileHeader, scanID string, sequenceID int) uploadPageResult {
+	result := uploadPageResult{SequenceID: sequenceID, Status: "failed", Error: userErrUploadFailed}
+	f, err := fh.Open()
+	if err != nil {
+		log.Errorf("upload scan=%s page=%d: unable to open uploaded file", scanID, sequenceID)
+		return result
+	}
+	defer func() { _ = f.Close() }()
+
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, f); err != nil {
+		log.Errorf("upload scan=%s page=%d: unable to read uploaded file", scanID, sequenceID)
+		return result
+	}
+	if ctx.Err() != nil {
+		return result
+	}
+
+	digest := contentdigest.Sum(buf.Bytes())
+	page := models.ScannedPage{
+		Reader:        bytes.NewReader(buf.Bytes()),
+		ScanID:        scanID,
+		SequenceID:    sequenceID,
+		ContentDigest: digest,
+	}
+
+	reservation, err := s.indexer.ReserveContentDigest(ctx, digest, page.ID())
+	if err != nil {
+		log.Errorf("upload scan=%s page=%d: dedupe reservation failed", scanID, sequenceID)
+		return result
+	}
+	if !reservation.Reserved {
+		result.Status = "duplicate"
+		result.DuplicateOf = reservation.ExistingDocumentID
+		result.Error = userErrDuplicateDoc
+		log.Infof("upload scan=%s page=%d: duplicate of %s", scanID, sequenceID, reservation.ExistingDocumentID)
+		return result
+	}
+
+	indexed := false
+	defer func() {
+		if !indexed {
+			if err := s.releaseUploadDigest(ctx, digest, page.ID()); err != nil {
+				log.Warnf("upload scan=%s page=%d: unable to release content digest", scanID, sequenceID)
+			}
+		}
+	}()
+
+	if ctx.Err() != nil {
+		return result
+	}
+	if err := s.storage.Store(ctx, page); err != nil {
+		log.Errorf("upload scan=%s page=%d: storage failure", scanID, sequenceID)
+		return result
+	}
+
+	page.Reader = bytes.NewReader(buf.Bytes())
+	if err := s.indexer.Index(ctx, page); err != nil {
+		result.Error = userErrProcessingFailed
+		log.Errorf("upload scan=%s page=%d: indexer failure", scanID, sequenceID)
+		return result
+	}
+	indexed = true
+	result.Status = "indexed"
+	result.Error = ""
+
+	if ctx.Err() != nil {
+		return result
+	}
+	if generated, _, err := s.ensureThumbnailFromReader(ctx, scanID, sequenceID, bytes.NewReader(buf.Bytes())); err != nil {
+		if !errors.Is(err, errThumbnailStorageUnsupported) {
+			log.Warnf("upload scan=%s page=%d: unable to generate thumbnail", scanID, sequenceID)
+		}
+	} else if generated {
+		log.Debugf("upload scan=%s page=%d: generated thumbnail", scanID, sequenceID)
+	}
+	return result
 }
 
 // Explicit IDs preserve scanner ordering even when concurrent workers complete out of order.

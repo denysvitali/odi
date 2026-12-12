@@ -54,13 +54,16 @@ type Event struct {
 
 // Watcher monitors a directory and invokes a callback for qualifying files.
 type Watcher struct {
-	cfg     Config
-	w       *fsnotify.Watcher
-	mu      sync.Mutex
-	pending map[string]*time.Timer
-	doneDir string
-	cancel  context.CancelFunc
-	stopped chan struct{}
+	cfg      Config
+	w        *fsnotify.Watcher
+	mu       sync.Mutex
+	pending  map[string]*time.Timer
+	tasks    sync.WaitGroup
+	doneDir  string
+	used     bool
+	cancel   context.CancelFunc
+	stopped  chan struct{}
+	closeErr error
 }
 
 // New creates a Watcher from the given config. Call Start to begin monitoring.
@@ -83,10 +86,21 @@ func New(cfg Config) (*Watcher, error) {
 
 // Start begins watching and blocks until ctx is cancelled or Stop is called.
 // It registers the root directory (and optionally subdirectories) and invokes
-// processor for every qualifying file event.
+// processor for every qualifying file event. A watcher can only be started once.
 func (wt *Watcher) Start(ctx context.Context, processor FileProcessor) error {
+	wt.mu.Lock()
+	if wt.used {
+		wt.mu.Unlock()
+		return errors.New("watcher: already started or stopped")
+	}
+	wt.used = true
 	ctx, wt.cancel = context.WithCancel(ctx)
-	defer close(wt.stopped)
+	wt.mu.Unlock()
+	defer wt.shutdown()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if err := os.MkdirAll(wt.doneDir, 0o750); err != nil {
 		return fmt.Errorf("watcher: create .done dir: %w", err)
@@ -104,7 +118,7 @@ func (wt *Watcher) Start(ctx context.Context, processor FileProcessor) error {
 			if !ok {
 				return nil
 			}
-			wt.handleEvent(evt, processor)
+			wt.handleEvent(ctx, evt, processor)
 		case err, ok := <-wt.w.Errors:
 			if !ok {
 				return nil
@@ -114,14 +128,45 @@ func (wt *Watcher) Start(ctx context.Context, processor FileProcessor) error {
 	}
 }
 
-// Stop signals the watcher to stop and waits for the run loop to exit.
+// Stop discards pending files and waits for active processors and moves to finish.
+// It must not be called from a processor.
 func (wt *Watcher) Stop() error {
+	wt.mu.Lock()
+	// Before Start there is no run loop to perform shutdown on our behalf.
+	stopBeforeStart := !wt.used
+	wt.used = true
 	if wt.cancel != nil {
 		wt.cancel()
 	}
-	err := wt.w.Close()
+	wt.mu.Unlock()
+	if stopBeforeStart {
+		wt.shutdown()
+	}
 	<-wt.stopped
-	return err
+	return wt.closeErr
+}
+
+// Only the run loop schedules timers. Once it exits, no more tasks can be added.
+func (wt *Watcher) shutdown() {
+	wt.mu.Lock()
+	if wt.cancel != nil {
+		wt.cancel()
+	}
+	for _, timer := range wt.pending {
+		wt.stopTimer(timer)
+	}
+	clear(wt.pending)
+	wt.mu.Unlock()
+	wt.closeErr = wt.w.Close()
+	wt.tasks.Wait()
+	close(wt.stopped)
+}
+
+func (wt *Watcher) stopTimer(timer *time.Timer) {
+	// A timer that already fired will call Done itself, even if superseded.
+	if timer.Stop() {
+		wt.tasks.Done()
+	}
 }
 
 func (wt *Watcher) addWatchPaths() error {
@@ -142,7 +187,7 @@ func (wt *Watcher) addWatchPaths() error {
 	return nil
 }
 
-func (wt *Watcher) handleEvent(evt fsnotify.Event, processor FileProcessor) {
+func (wt *Watcher) handleEvent(ctx context.Context, evt fsnotify.Event, processor FileProcessor) {
 	// Ignore events on the .done directory itself.
 	if strings.HasPrefix(evt.Name, wt.doneDir) {
 		return
@@ -162,14 +207,22 @@ func (wt *Watcher) handleEvent(evt fsnotify.Event, processor FileProcessor) {
 	// Debounce: cancel any existing timer for this path and start a new one.
 	wt.mu.Lock()
 	if t, ok := wt.pending[evt.Name]; ok {
-		t.Stop()
+		wt.stopTimer(t)
 	}
-	wt.pending[evt.Name] = time.AfterFunc(wt.cfg.debounce(), func() {
+	wt.tasks.Add(1)
+	var timer *time.Timer
+	timer = time.AfterFunc(wt.cfg.debounce(), func() {
+		defer wt.tasks.Done()
 		wt.mu.Lock()
+		if wt.pending[evt.Name] != timer || ctx.Err() != nil {
+			wt.mu.Unlock()
+			return
+		}
 		delete(wt.pending, evt.Name)
 		wt.mu.Unlock()
 		wt.processFile(evt.Name, processor)
 	})
+	wt.pending[evt.Name] = timer
 	wt.mu.Unlock()
 }
 

@@ -99,16 +99,20 @@ func WithTimeout(d time.Duration) Option {
 // A single Idempotency-Key is generated once per logical request and reused
 // across every retry attempt so the OCR server can safely deduplicate.
 func (c *Client) Process(ctx context.Context, f io.Reader) (*OcrResult, error) {
-	// Buffer the payload so we can retry.
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read input: %w", err)
-	}
-
+	// Acquire before buffering so queued requests don't hold full image copies.
 	if err := c.acquire(ctx); err != nil {
 		return nil, err
 	}
 	defer c.release()
+	// A free slot and cancellation may become ready together.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("unable to read input: %w", err)
+	}
 
 	ocrURL, err := c.endpoint.Parse("/api/v1/ocr")
 	if err != nil {
