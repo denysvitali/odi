@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
@@ -19,6 +20,7 @@ import (
 	"github.com/denysvitali/odi/pkg/contentdigest"
 	"github.com/denysvitali/odi/pkg/indexer"
 	"github.com/denysvitali/odi/pkg/models"
+	"github.com/denysvitali/odi/pkg/reindex"
 )
 
 var pdfCmd = &cobra.Command{
@@ -68,7 +70,9 @@ func runPDF(cmd *cobra.Command, args []string) error {
 	opts := commandIndexerOptions(cmd, llmClient)
 	opts = append(opts, indexer.WithOcrApiCAPath(GetString(cmd, FlagOcrCaPath)))
 
-	idx, err := indexer.New(
+	ctx := cmd.Context()
+	idx, err := indexer.NewWithContext(
+		ctx,
 		GetString(cmd, FlagOsAddr),
 		GetString(cmd, FlagOcrAPIAddr),
 		GetString(cmd, FlagZefixDsn),
@@ -79,15 +83,15 @@ func runPDF(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx := context.Background()
 	res, err := idx.PingOpensearch(ctx)
+	if res != nil && res.Body != nil {
+		_ = res.Body.Close()
+	}
 	if err != nil {
-		ui.PrintErrorf("Failed to ping OpenSearch: %v", err)
-		return err
+		return fmt.Errorf("ping OpenSearch: %w", err)
 	}
 	if res.IsError() {
-		ui.PrintErrorf("OpenSearch ping failed: %s", res.Status())
-		return nil
+		return fmt.Errorf("OpenSearch ping failed with HTTP %d", res.StatusCode)
 	}
 	ui.PrintSuccess("Connected to OpenSearch")
 
@@ -105,24 +109,33 @@ func runPDF(cmd *cobra.Command, args []string) error {
 	}
 
 	if len(pdfFiles) == 0 {
-		ui.PrintWarningf("No PDF files found in %s", inputDir)
+		ui.PrintWarningf("No PDF files found")
 		return nil
 	}
 
-	ui.PrintInfof("Found %d PDF file(s) in %s", len(pdfFiles), inputDir)
+	ui.PrintInfof("Found %d PDF file(s)", len(pdfFiles))
 
 	scanID := uuid.NewString()
 	seq := 0
 	indexed := 0
 
-	for _, pdfPath := range pdfFiles {
-		log.Infof("Processing %s", filepath.Base(pdfPath))
-		n, err := indexPDF(ctx, idx, pdfPath, scanID, &seq)
-		if err != nil {
-			log.Errorf("Failed to process %s: %v", pdfPath, err)
-			continue
+	failed := 0
+	for i, pdfPath := range pdfFiles {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		n, err := indexPDF(ctx, idx, pdfPath, scanID, &seq)
 		indexed += n
+		if err != nil {
+			log.Errorf("failed to process PDF scan=%s file=%d", scanID, i+1)
+			failed++
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if failed > 0 {
+		return fmt.Errorf("scan %s: %d of %d PDFs failed or incomplete, %d images indexed", scanID, failed, len(pdfFiles), indexed)
 	}
 
 	ui.PrintSuccessf("Indexing complete. %d image(s) indexed from %d PDF(s). Scan ID: %s",
@@ -132,7 +145,7 @@ func runPDF(cmd *cobra.Command, args []string) error {
 
 // indexPDF extracts embedded images from a PDF and indexes each one.
 // It returns the number of images successfully submitted for indexing.
-func indexPDF(ctx context.Context, idx *indexer.Indexer, pdfPath, scanID string, seq *int) (int, error) {
+func indexPDF(ctx context.Context, idx reindex.Indexer, pdfPath, scanID string, seq *int) (int, error) {
 	f, err := os.Open(pdfPath)
 	if err != nil {
 		return 0, fmt.Errorf("open PDF: %w", err)
@@ -148,12 +161,20 @@ func indexPDF(ctx context.Context, idx *indexer.Indexer, pdfPath, scanID string,
 		return 0, fmt.Errorf("extract images from PDF: %w", err)
 	}
 
-	count := 0
+	return indexPDFImages(ctx, idx, pageImages, scanID, seq)
+}
+
+func indexPDFImages(ctx context.Context, idx reindex.Indexer, pageImages []map[int]model.Image, scanID string, seq *int) (int, error) {
+	indexed, duplicates, failed := 0, 0, 0
 	for _, pageMap := range pageImages {
 		for _, img := range pageMap {
+			if err := ctx.Err(); err != nil {
+				return indexed, err
+			}
 			data, readErr := io.ReadAll(img.Reader)
 			if readErr != nil {
-				logrus.Errorf("Failed to read image from %s: %v", filepath.Base(pdfPath), readErr)
+				logrus.Errorf("failed to read image scan=%s object=%d", scanID, img.ObjNr)
+				failed++
 				continue
 			}
 
@@ -166,33 +187,41 @@ func indexPDF(ctx context.Context, idx *indexer.Indexer, pdfPath, scanID string,
 			}
 			reservation, reserveErr := idx.ReserveContentDigest(ctx, page.ContentDigest, page.ID())
 			if reserveErr != nil {
-				logrus.Errorf("Failed to reserve content digest for image (obj %d) from %s: %v",
-					img.ObjNr, filepath.Base(pdfPath), reserveErr)
+				logrus.Errorf("failed to reserve digest scan=%s seq=%d", scanID, *seq)
+				failed++
 				continue
 			}
 			if !reservation.Reserved {
-				logrus.Infof("Skipping duplicate image (obj %d) from %s; duplicate of %s",
-					img.ObjNr, filepath.Base(pdfPath), reservation.ExistingDocumentID)
+				duplicates++
 				continue
 			}
 
 			indexErr := idx.Index(ctx, page)
 			if indexErr != nil {
-				if releaseErr := idx.ReleaseContentDigest(ctx, page.ContentDigest, page.ID()); releaseErr != nil {
-					logrus.Warnf("Failed to release content digest for image (obj %d) from %s after index failure: %v",
-						img.ObjNr, filepath.Base(pdfPath), releaseErr)
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				releaseErr := idx.ReleaseContentDigest(cleanupCtx, page.ContentDigest, page.ID())
+				cancel()
+				if releaseErr != nil {
+					logrus.Warnf("failed to release digest scan=%s seq=%d", scanID, *seq)
 				}
-				logrus.Errorf("Failed to index image (obj %d) from %s: %v",
-					img.ObjNr, filepath.Base(pdfPath), indexErr)
+				logrus.Errorf("failed to index image scan=%s seq=%d", scanID, *seq)
+				failed++
 				continue
 			}
-			count++
+			indexed++
 		}
 	}
 
-	if count == 0 && len(pageImages) == 0 {
-		logrus.Warnf("No embedded images found in %s (text-only PDF?)", filepath.Base(pdfPath))
+	if err := ctx.Err(); err != nil {
+		return indexed, err
+	}
+	if failed > 0 {
+		return indexed, fmt.Errorf("%d embedded images failed", failed)
+	}
+	if indexed+duplicates == 0 {
+		logrus.Warnf("no embedded images found in PDF scan=%s", scanID)
+		return 0, fmt.Errorf("no embedded images found")
 	}
 
-	return count, nil
+	return indexed, nil
 }

@@ -3,12 +3,13 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
@@ -80,17 +81,18 @@ func runIndex(cmd *cobra.Command, args []string) error {
 	}
 	defer backend.Close()
 
-	ctx := context.Background()
-
+	ctx := cmd.Context()
 	if err := backend.Ping(ctx); err != nil {
-		ui.PrintErrorf("Backend not reachable: %v", err)
-		return err
+		return fmt.Errorf("backend not reachable: %w", err)
 	}
 
+	return indexDirectory(ctx, backend, inputDir, workers)
+}
+
+func indexDirectory(ctx context.Context, backend ingestor.Backend, inputDir string, workers int) error {
 	files, err := os.ReadDir(inputDir)
 	if err != nil {
-		ui.PrintErrorf("Failed to read directory: %v", err)
-		return err
+		return fmt.Errorf("read input directory: %w", err)
 	}
 
 	// Filter to image-like files only
@@ -108,44 +110,61 @@ func runIndex(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	ui.PrintInfof("Processing %d files from %s", len(imageFiles), inputDir)
+	ui.PrintInfof("Processing %d files", len(imageFiles))
 
 	ch := make(chan models.ScannedPage, workers)
 	wg := sync.WaitGroup{}
+	var failed atomic.Int64
 
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for page := range ch {
+				if ctx.Err() != nil {
+					return
+				}
 				if err := backend.ProcessPage(ctx, page); err != nil {
-					log.Errorf("unable to process %s seq=%d: %v", page.ScanID, page.SequenceID, err)
+					logrus.Errorf("unable to process scan=%s seq=%d", page.ScanID, page.SequenceID)
+					failed.Add(1)
 				}
 			}
-		}()
+		})
 	}
 
 	scanID := uuid.NewString()
-	seq := 0
-	for _, file := range imageFiles {
-		seq++
-		data, err := os.ReadFile(path.Join(inputDir, file.Name()))
+readFiles:
+	for i, file := range imageFiles {
+		if ctx.Err() != nil {
+			break
+		}
+		data, err := os.ReadFile(filepath.Join(inputDir, file.Name()))
 		if err != nil {
-			log.Errorf("Unable to read file %s: %v", file.Name(), err)
+			logrus.Errorf("unable to read scan=%s seq=%d", scanID, i+1)
+			failed.Add(1)
 			continue
 		}
-		ch <- models.ScannedPage{
+		select {
+		case ch <- models.ScannedPage{
 			Reader:     bytes.NewReader(data),
 			ScanID:     scanID,
-			SequenceID: seq,
+			SequenceID: i + 1,
+		}:
+		case <-ctx.Done():
+			break readFiles
 		}
 	}
 	close(ch)
 	wg.Wait()
 
+	// Remote backends may still have a partial batch after a page failed.
+	var importErr error
+	if n := failed.Load(); n > 0 {
+		importErr = fmt.Errorf("scan %s: indexing incomplete (errors=%d files=%d)", scanID, n, len(imageFiles))
+	}
 	if err := backend.Flush(ctx); err != nil {
-		ui.PrintErrorf("Flush failed: %v", err)
-		return err
+		importErr = errors.Join(importErr, fmt.Errorf("flush scan %s: %w", scanID, err))
+	}
+	if importErr != nil || ctx.Err() != nil {
+		return errors.Join(importErr, ctx.Err())
 	}
 
 	ui.PrintSuccessf("Indexing complete. Scan ID: %s", scanID)
