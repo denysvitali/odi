@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.24
 
-FROM golang:1.26.12-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 ENV CGO_ENABLED=0 \
     GOFLAGS="-buildvcs=false -mod=mod"
 
