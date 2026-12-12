@@ -1,58 +1,66 @@
 # Document workspace
 
-The overview brings together recent documents, favorites, saved searches, and deadlines extracted
-from the archive. Counts and documents come from ODI's API; failed requests display an unavailable
-state and a retry action. A missing extracted deadline does not imply a document has no obligations.
-Open the source document before acting on an extracted date.
+The home page brings together recent documents, saved searches and upcoming dates. **Upcoming**
+shows the first three deadlines found in the next 90 days. Expand the list to see more.
+Always check dates against the source document. Automatic extraction can miss deadlines.
 
 ## Finding documents
 
-Use the overview search field for full-text search, including quoted phrases and AND / OR / NOT.
-Filters can search without a text query. Category shortcuts search indexed document types; documents
-without classification do not appear in those category results. Search text and filters live in the
-URL, so browser back/forward and bookmarked links restore the same search. Links may contain sensitive
-search terms; only share them with people who should see those terms. Document access still uses the
-configured API authentication.
+Type a phrase or use AND, OR and NOT in the search field. Press `/` to focus search from any page.
+Press `Ctrl+K` or `⌘K` for Quick find, which includes saved searches, recent queries and commands.
+Press `?` for keyboard shortcuts.
 
-Choose **Save search**, give it a name, and save it on the device. The overview can reopen or remove
-saved searches, or rename them without changing their query and filters. Up to twelve searches are stored in this browser's local storage, including their
-filters. They are not synced to other devices, and clearing browser storage removes them. Storage
-failures are reported instead of claiming the search was saved.
+To start without a keyword, open the filter icon beside the home page search button. For example,
+choose **Without** under Barcode and enter a date range, then choose **Show results**. Remove
+an individual filter above the results or clear them together. The category shortcuts match
+indexed document types and depend on classification being available.
 
-Mobile search filters use a keyboard-accessible drawer with focus trapping and Escape dismissal.
-Selected filters stay available when facet suggestions are missing. Barcode presence supports both
-with-barcode and without-barcode searches.
+Search terms and filters appear in the URL so Back and Forward restore the search. A bookmarked
+URL may contain sensitive terms. **Save search** stores up to twelve named searches in this
+browser. You can rename one without changing its filters. Clearing browser storage removes
+saved searches, recent queries, local tags, favorites, display preferences and the API token.
 
-## Browsing
+## Browsing and organizing
 
-Document listings provide list and grid views; the browser remembers the preference. Sorting changes
-only the documents currently loaded, not the archive-wide server order. Load more pages to include
-more documents. The overview's recent listing starts in list view. Row actions open document details,
-star documents, or select them when bulk selection is enabled. Grid cards support keyboard activation
-and arrow navigation while the cards have focus.
+**All documents** lists the most recently indexed pages first. The browser remembers your list
+or grid preference. Sorting, local tag filtering and CSV export apply to loaded documents.
+Load more pages to include more of the archive. A plus sign after a result count means the
+index reported a lower bound. If loading the next page fails, existing results stay visible.
+Try again, or refresh the list if the cursor has expired.
 
-Favorites load saved document IDs directly, including documents outside the first archive page.
-Individual failures leave the remaining favorites available and can be retried. Search results in
-list view display sanitized matching snippets. Upcoming deadlines are grouped into the next seven
-days, the next thirty days, and later dates.
+Choose **Select** to export a subset or edit tags on several documents together. The tag editor
+shows tags common to the selection. Removing one removes it from every selected document.
+Tags unique to individual documents stay in place. These local tags are separate from tags
+extracted during indexing, which appear in search filters.
 
-The desktop sidebar exposes every application route. On phones, the navigation button opens a
-keyboard-accessible drawer with focus trapping and Escape dismissal. The header retains search,
-upload, and theme controls. Light/dark mode follows the device until manually selected; reduced-motion
-preferences apply across the interface. All assets and fonts are local.
+Open a document to review its preview, text, dates and barcodes. **Related** searches other scans
+for similar content when you open the tab. Browser Back returns to the previous document.
+**Copy link** copies a document URL without your search terms. Opening it still requires access
+to the archive. **Share** creates a separate time-limited link, optionally protected with a
+passphrase and view limit. Manage or revoke links under **Shares**.
+
+## Uploading documents
+
+Choose **Upload** or drop files into the workspace. The browser splits PDFs into page images
+and shows a numbered queue. Remove unwanted pages before uploading. Each request carries at
+most 25 pages and 199 MiB of page data to leave room for multipart headers.
+
+Duplicate pages link to existing documents. An entirely duplicate batch does not stop later
+batches. Choose **Review failed pages** after a partial import to retry only the affected pages.
+A canceled transfer may already have indexed some pages. You can retry the queue while the
+upload page stays open. Leaving the page clears the queue.
 
 ## Verification
 
-Run from `frontend/`:
+Run these commands from `frontend/` after installing dependencies and Playwright Chromium.
 
 ```sh
-pnpm exec vitest run --maxWorkers=2
+pnpm test
 pnpm run lint
 pnpm run build
-pnpm exec playwright test
+pnpm run test:e2e
 ```
 
-The browser cases use synthetic API fixtures and run against the built frontend at desktop and phone
-sizes. They cover saved search restoration, filter-only requests, sorting, view switching, navigation,
-manual theme selection, overflow, and retryable search failures without requiring real documents or
-services.
+The browser tests use synthetic API responses on desktop and phone viewports. They exercise
+authenticated uploads and previews, navigation, keyboard focus, filters, pagination recovery,
+saved searches, related documents, view switching and dark mode.

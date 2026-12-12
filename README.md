@@ -5,6 +5,11 @@
 
 **Privacy-first, self-hosted document digitization.** Scan paper documents with a network scanner, run OCR on a device you control, and full-text search the archive — no required cloud services, no telemetry.
 
+The [document workspace](docs/frontend-workspace.md) lets you search by text or metadata,
+review upcoming dates, find related scans and organize documents with favorites and tags.
+
+![ODI search and recent documents with synthetic example data](docs/archive-overview.png)
+
 ## Architecture
 
 Two separate flows: an **ingestion pipeline** that pulls pages from a scanner and pushes them through OCR into search + storage, and a **query path** where the SPA talks exclusively to the backend's REST API.
@@ -132,6 +137,16 @@ The Go binary (`odi`, or `go run .`) is a single Cobra CLI:
 | `zefix-import` | Import a Zefix JSON dump into PostgreSQL |
 | `zefix-find` | Look up a company by name in the local Zefix database |
 | `version` | Show the build version |
+
+### Import results
+
+Both `odi index` and `odi pdf` exit with a nonzero status if an input cannot be read or
+processed. Successfully indexed pages stay in the archive. The index command flushes
+pending remote batches before reporting import errors. A duplicate is a successful skip.
+
+The PDF command extracts **embedded images**. It reports a PDF with no embedded images as
+an incomplete import. To index a PDF that contains selectable text or vector drawings,
+use **Upload** in the browser to render each page for OCR.
 
 ## Make Targets
 

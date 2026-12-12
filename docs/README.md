@@ -15,6 +15,8 @@
 
 ## Project Guides
 
+- [Document workspace](frontend-workspace.md) covers search, uploads, document review and sharing.
+
 - [`../README.md`](../README.md) — Quickstart, environment variables, and architecture overview.
 - [`../CLAUDE.md`](../CLAUDE.md) — Codebase layout and common commands for contributors.
 
